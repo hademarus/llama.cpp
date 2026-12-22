@@ -875,6 +875,24 @@ extern "C" {
             const struct llama_context * ctx,
                                  float * out_scale);
 
+    // Configure post-apply FP32 residual activation capture for the next decode(s).
+    LLAMA_API void llama_set_capture_plan(
+            struct llama_context * ctx,
+                   const int32_t * layers,
+                          size_t   n_layers,
+                   const int32_t * positions,
+                          size_t   n_positions);
+
+    LLAMA_API void llama_clear_capture_plan(struct llama_context * ctx);
+
+    // Copy captured FP32 residual activation [n_embd] for (layer_id, global_pos) into dst.
+    LLAMA_API bool llama_get_captured_activation(
+            const struct llama_context * ctx,
+                               int32_t   layer_id,
+                               int32_t   global_pos,
+                                 float * dst,
+                                size_t   n_floats);
+
     //
     // Memory
     //

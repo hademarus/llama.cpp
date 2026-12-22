@@ -145,6 +145,15 @@ struct llama_glp_runtime_state {
     }
 };
 
+struct llama_capture_plan {
+    bool                 active  = false;
+    std::vector<int32_t> layers;           // sorted unique layer ids
+    std::vector<int32_t> global_positions; // sorted unique global token positions
+    uint64_t             version = 0;
+
+    bool wants_layer(int32_t il) const;
+};
+
 // Apply GLP v1..v6 operator (including gate-before-steer at gate_layer) inside llm_graph_context::build_cvec.
 // Updates `t_gate_io` when gate_layer evaluates the prompt-latched gate in-graph.
 ggml_tensor * llama_glp_build_layer(
@@ -156,6 +165,16 @@ ggml_tensor * llama_glp_build_layer(
         const llama_glp_runtime_state & rt,
         ggml_tensor                  *& t_gate_io,
         ggml_tensor                  *& t_pos_mask_io);
+
+// Attach post-apply residual activation capture at layer `il` if `plan` selects it.
+void llama_glp_build_capture(
+        ggml_context             * ctx0,
+        llm_graph_result         * res,
+        const llama_ubatch       & ubatch,
+        ggml_tensor              * cur,
+        int32_t                    il,
+        const llama_capture_plan & plan,
+        ggml_tensor             *& t_cap_rows_io);
 
 // Utility: SHA-256 hex digest (lowercase 64 chars)
 std::string llama_glp_sha256_hex(const uint8_t * data, size_t len);

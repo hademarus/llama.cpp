@@ -582,6 +582,22 @@ std::vector<int32_t> active_row_positions(const llama_ubatch & ubatch, int64_t T
     return out;
 }
 
+// Graph input: I32 local row indices [n_cap] for post-apply activation capture
+class llm_graph_input_glp_cap_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_glp_cap_rows(ggml_tensor * t, std::vector<int32_t> rows)
+        : t_rows(t), local_rows(std::move(rows)) {}
+
+    void set_input(const llama_ubatch * /*ubatch*/) override {
+        if (!t_rows || local_rows.empty()) return;
+        ggml_backend_tensor_set(t_rows, local_rows.data(), 0, local_rows.size() * sizeof(int32_t));
+    }
+
+private:
+    ggml_tensor        * t_rows = nullptr;
+    std::vector<int32_t> local_rows;
+};
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -602,6 +618,11 @@ const llama_glp_layer * llama_glp_vector::find_layer(int32_t layer_id) const {
         return &(*it);
     }
     return nullptr;
+}
+
+bool llama_capture_plan::wants_layer(int32_t il) const {
+    if (!active || layers.empty() || global_positions.empty()) return false;
+    return std::binary_search(layers.begin(), layers.end(), il);
 }
 
 void llama_glp_vector::recompute_runtime_digest() {
@@ -1959,4 +1980,54 @@ ggml_tensor * llama_glp_build_layer(
     }
 
     return out;
+}
+
+void llama_glp_build_capture(
+        ggml_context             * ctx0,
+        llm_graph_result         * res,
+        const llama_ubatch       & ubatch,
+        ggml_tensor              * cur,
+        int32_t                    il,
+        const llama_capture_plan & plan,
+        ggml_tensor             *& t_cap_rows_io) {
+    if (!res || !cur || !ubatch.pos || !plan.wants_layer(il)) {
+        return;
+    }
+    const int64_t T = cur->ne[1];
+    const bool is_full_ubatch = (T == static_cast<int64_t>(ubatch.n_tokens));
+    const auto row_pos = active_row_positions(ubatch, T);
+    if (row_pos.empty()) {
+        return;
+    }
+
+    std::vector<int32_t> local_rows;
+    std::vector<int32_t> matched_pos;
+    for (size_t i = 0; i < row_pos.size(); ++i) {
+        const int32_t p = row_pos[i];
+        if (std::binary_search(plan.global_positions.begin(), plan.global_positions.end(), p)) {
+            local_rows.push_back(static_cast<int32_t>(i));
+            matched_pos.push_back(p);
+        }
+    }
+    if (local_rows.empty()) {
+        return;
+    }
+
+    ggml_tensor * tr = nullptr;
+    if (is_full_ubatch && t_cap_rows_io) {
+        tr = t_cap_rows_io;
+    } else {
+        tr = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, static_cast<int64_t>(local_rows.size()));
+        ggml_format_name(tr, "glp.cap_rows.%d", il);
+        ggml_set_input(tr);
+        res->add_input(std::make_unique<llm_graph_input_glp_cap_rows>(tr, std::move(local_rows)));
+        if (is_full_ubatch) {
+            t_cap_rows_io = tr;
+        }
+    }
+
+    ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+    ggml_tensor * cap   = ggml_get_rows(ctx0, cur_c, tr); // [H, n_cap] F32
+    ggml_format_name(cap, "glp.cap.%d", il);
+    res->t_glp_captures.push_back({ il, cap, std::move(matched_pos) });
 }

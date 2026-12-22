@@ -900,7 +900,9 @@ struct llm_graph_params {
     ggml_backend_t backend_cpu;
 
     const llama_adapter_cvec     * cvec;
+    const llama_capture_plan     * capture_plan = nullptr;
     uint64_t                       cvec_state_version = 0;
+    uint64_t                       capture_version    = 0;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
@@ -999,8 +1001,9 @@ struct llm_graph_params {
             return false;
         }
 
-        // Never reuse graph when dynamic position-dependent GLP (decode_only / unlatched gate) is active
-        if (cvec_state_version != other.cvec_state_version) {
+        // Never reuse graph when capture or dynamic position-dependent GLP (decode_only / unlatched gate) is active
+        if (capture_version != 0 || other.capture_version != 0 ||
+            cvec_state_version != other.cvec_state_version) {
             return false;
         }
         if (cvec && cvec->glp.active() &&
@@ -1086,6 +1089,13 @@ public:
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
     ggml_tensor * t_glp_gate    = nullptr; // [1, 1] F32 GLP v6 prompt-latched gate output
+
+    struct glp_capture_entry {
+        int32_t              layer_id = 0;
+        ggml_tensor        * tensor   = nullptr;
+        std::vector<int32_t> positions;
+    };
+    std::vector<glp_capture_entry> t_glp_captures;
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1188,6 +1198,7 @@ struct llm_graph_context {
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
 
     const llama_adapter_cvec     * cvec;
+    const llama_capture_plan     * capture_plan = nullptr;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
@@ -1212,6 +1223,7 @@ struct llm_graph_context {
 
     mutable ggml_tensor * t_glp_gate_cur = nullptr;
     mutable ggml_tensor * t_glp_pos_mask = nullptr;
+    mutable ggml_tensor * t_glp_cap_rows = nullptr;
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;

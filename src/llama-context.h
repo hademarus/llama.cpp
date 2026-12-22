@@ -163,6 +163,20 @@ struct llama_context {
 
     bool get_glp_gate_result(float & out_scale) const;
 
+    void set_capture_plan(
+            const int32_t * layers,
+            size_t          n_layers,
+            const int32_t * positions,
+            size_t          n_positions);
+
+    void clear_capture_plan();
+
+    bool get_captured_activation(
+            int32_t layer_id,
+            int32_t global_pos,
+            float * dst,
+            size_t  n_floats) const;
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
@@ -374,8 +388,10 @@ private:
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
 
+    llama_capture_plan capture_plan;
     bool               last_glp_gate_evaluated = false;
     float              last_glp_gate_scale     = 1.0f;
+    std::map<std::pair<int32_t, int32_t>, std::vector<float>> capture_results;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 

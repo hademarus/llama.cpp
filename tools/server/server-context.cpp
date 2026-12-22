@@ -65,8 +65,10 @@ static common_speculative_output_limits server_output_limits(const common_params
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
 
-    result.total   = std::max<int32_t>(1, result.total);
-    result.per_seq = std::max<int32_t>(1, result.per_seq);
+    // Reserve room for up to 64 outputs per batch for /v1/diagnostics/{capture,logprobs}
+    const int32_t diag_out_min = std::min<int32_t>(params.n_batch, 64);
+    result.total   = std::max<int32_t>(diag_out_min, result.total);
+    result.per_seq = std::max<int32_t>(diag_out_min, result.per_seq);
     return result;
 }
 
@@ -1177,8 +1179,13 @@ public:
 
     server_decision_context decision;
 
-    // GLP control vector registry (Tier 1)
+    // GLP control vector registry and cached model metadata for diagnostics
     server_glp_store glp_store;
+    std::string      diag_quant_sha256;
+    std::string      diag_kv_cache_quant;
+    std::string      diag_chat_template;
+    std::string      diag_chat_template_sha256;
+    std::vector<std::string> diag_reasoning_tags;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -1865,10 +1872,12 @@ private:
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
-        // Initialize Tier 1 GLP control vector store
+        // Populate diagnostics fingerprint & initialize Tier 1 GLP control vector store
+        diag_quant_sha256   = server_glp_file_fingerprint_sha256(params_base.model.path);
+        diag_kv_cache_quant = server_glp_kv_quant_str(params_base.cache_type_k, params_base.cache_type_v);
         {
             std::string glp_err;
-            if (!glp_store.init(model_tgt, model_name, params_base, "", "", glp_err)) {
+            if (!glp_store.init(model_tgt, model_name, params_base, diag_quant_sha256, diag_kv_cache_quant, glp_err)) {
                 SRV_ERR("failed to initialize GLP control vectors: %s\n", glp_err.c_str());
                 return false;
             }
@@ -1989,6 +1998,9 @@ private:
                 /* json_schema           */ params_base.sampling.json_schema
             };
 
+            diag_chat_template        = common_chat_templates_source(chat_params.tmpls.get(), "");
+            diag_chat_template_sha256 = server_glp_sha256_string(diag_chat_template);
+            diag_reasoning_tags       = server_glp_detect_reasoning_tags(diag_chat_template);
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
@@ -3787,9 +3799,643 @@ private:
                     res->id = task.id;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_DIAG_CAPTURE:
+                {
+                    bool any_busy = false;
+                    for (const auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            any_busy = true;
+                            break;
+                        }
+                    }
+                    if (any_busy) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    run_diag_capture(task);
+                } break;
+            case SERVER_TASK_TYPE_DIAG_LOGPROBS:
+                {
+                    bool any_busy = false;
+                    for (const auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            any_busy = true;
+                            break;
+                        }
+                    }
+                    if (any_busy) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    run_diag_logprobs(task);
+                } break;
         }
 
         return true;
+    }
+
+    //
+    // Tier 2 hidden-state diagnostics execution (runs exclusively on main loop thread when slots are idle)
+    //
+
+    void run_diag_capture(const server_task & task) {
+        const int64_t t_start = ggml_time_us();
+        const auto & req = task.diag_capture;
+
+        struct diag_guard {
+            llama_context * ctx;
+            server_slot * slot0;
+            ~diag_guard() {
+                if (ctx) {
+                    llama_clear_capture_plan(ctx);
+                    llama_set_glp_vector(ctx, nullptr, -1, -1, 1.0f, false);
+                }
+                if (slot0) {
+                    slot0->prompt_clear();
+                }
+            }
+        } guard { ctx_tgt, slots.empty() ? nullptr : &slots[0] };
+
+        common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
+        llama_set_embeddings(ctx_tgt, false);
+
+        const int32_t n_embd  = llama_model_n_embd(model_tgt);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        const int32_t n_batch_max = std::max<int32_t>(1, llama_n_batch(ctx_tgt));
+        const int32_t max_out_per_chunk = std::min<int32_t>(n_batch_max, 64);
+
+        llama_glp_info ginfo = {};
+        if (req.cvec) {
+            llama_glp_get_info(req.cvec.get(), &ginfo);
+        }
+
+        std::vector<server_glp_st_tensor> tensors;
+        std::vector<int32_t> token_counts;
+        token_counts.reserve(req.prompt_tokens.size());
+
+        const bool is_per_stream = (req.stream_mode == "per_stream");
+
+        for (size_t pi = 0; pi < req.prompt_tokens.size(); ++pi) {
+            const auto & tokens = req.prompt_tokens[pi];
+            const int32_t T = (int32_t) tokens.size();
+            if (T <= 0 || T >= n_ctx) {
+                send_error(task, string_format("prompt %zu length %d out of bounds (1..%d)", pi, T, n_ctx - 1), ERROR_TYPE_INVALID_REQUEST);
+                return;
+            }
+            token_counts.push_back(T);
+
+            if (!slots.empty()) {
+                slots[0].prompt_clear();
+            } else {
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), 0, -1, -1);
+            }
+
+            const int32_t steer_from_pos = (req.cvec && ginfo.apply_scope == 1)
+                ? std::max<int32_t>(0, T - 1) : -1;
+            const bool has_gate = (req.cvec && ginfo.has_gate);
+            int32_t gate_eval_pos = has_gate
+                ? server_glp_resolve_gate_eval_pos(vocab, tokens, std::max<int32_t>(0, T - 1)) : -1;
+            bool gate_latched = !has_gate;
+            float gate_scale = 1.0f;
+
+            auto sync_glp = [&]() {
+                if (req.cvec) {
+                    llama_set_glp_vector(ctx_tgt, req.cvec.get(), steer_from_pos,
+                            gate_latched ? -1 : gate_eval_pos, gate_scale, gate_latched);
+                } else {
+                    llama_set_glp_vector(ctx_tgt, nullptr, -1, -1, 1.0f, false);
+                }
+            };
+            auto maybe_latch_gate = [&]() {
+                if (req.cvec && has_gate && !gate_latched) {
+                    float g_val = 1.0f;
+                    if (llama_get_glp_gate_result(ctx_tgt, &g_val)) {
+                        gate_scale   = g_val;
+                        gate_latched = true;
+                        sync_glp();
+                    }
+                }
+            };
+
+            if (req.position_str == "after_think") {
+                // Prefill prompt, then greedy-decode up to max_think_tokens until closing reasoning tag
+                sync_glp();
+                llama_clear_capture_plan(ctx_tgt);
+
+                for (int32_t off = 0; off < T; ) {
+                    const int32_t chunk = std::min<int32_t>(n_batch_max, T - off);
+                    llama_batch b = llama_batch_init(chunk, 0, 1);
+                    b.n_tokens = chunk;
+                    for (int32_t j = 0; j < chunk; ++j) {
+                        b.token[j]     = tokens[off + j];
+                        b.pos[j]       = off + j;
+                        b.n_seq_id[j]  = 1;
+                        b.seq_id[j][0] = 0;
+                        b.logits[j]    = (off + j == T - 1) ? 1 : 0;
+                    }
+                    const int rc = llama_decode(ctx_tgt, b);
+                    llama_batch_free(b);
+                    if (rc != 0) {
+                        send_error(task, string_format("capture prefill failed (rc=%d)", rc), ERROR_TYPE_SERVER);
+                        return;
+                    }
+                    maybe_latch_gate();
+                    off += chunk;
+                }
+
+                // Determine closing tag
+                const std::string close_tag = (diag_reasoning_tags.size() >= 2 && !diag_reasoning_tags[1].empty())
+                    ? diag_reasoning_tags[1] : std::string("</think>");
+                std::string gen_text;
+                int32_t cur_pos = T;
+                llama_token next_tok = 0;
+                {
+                    const float * logits = llama_get_logits_ith(ctx_tgt, -1);
+                    if (!logits) {
+                        send_error(task, "capture after_think: missing logits", ERROR_TYPE_SERVER);
+                        return;
+                    }
+                    int32_t best = 0;
+                    float best_v = logits[0];
+                    for (int32_t v = 1; v < n_vocab; ++v) {
+                        if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+                    }
+                    next_tok = (llama_token) best;
+                }
+
+                const int32_t max_steps = std::max<int32_t>(1, std::min<int32_t>(req.max_think_tokens, n_ctx - T - 2));
+                bool captured_done = false;
+                for (int32_t step = 0; step < max_steps; ++step) {
+                    gen_text += common_token_to_piece(vocab, next_tok, /*special=*/true);
+                    const bool hit_close = (gen_text.find(close_tag) != std::string::npos);
+                    const bool hit_eos   = llama_vocab_is_eog(vocab, next_tok);
+                    const bool is_last   = hit_close || hit_eos || (step + 1 == max_steps);
+
+                    if (is_last) {
+                        int32_t cap_pos = cur_pos;
+                        llama_set_capture_plan(ctx_tgt, req.layers.data(), req.layers.size(), &cap_pos, 1);
+                    } else {
+                        llama_clear_capture_plan(ctx_tgt);
+                    }
+
+                    llama_batch b = llama_batch_init(1, 0, 1);
+                    b.n_tokens     = 1;
+                    b.token[0]     = next_tok;
+                    b.pos[0]       = cur_pos;
+                    b.n_seq_id[0]  = 1;
+                    b.seq_id[0][0] = 0;
+                    b.logits[0]    = 1;
+                    const int rc = llama_decode(ctx_tgt, b);
+                    llama_batch_free(b);
+                    if (rc != 0) {
+                        send_error(task, string_format("capture after_think decode failed (rc=%d)", rc), ERROR_TYPE_SERVER);
+                        return;
+                    }
+                    cur_pos++;
+
+                    if (is_last) {
+                        for (int32_t L : req.layers) {
+                            server_glp_st_tensor t;
+                            t.name  = string_format("p%zu.layer.%d.residual_stream_post_layer", pi, L);
+                            t.shape = is_per_stream ? std::vector<int64_t>{1, n_embd} : std::vector<int64_t>{n_embd};
+                            t.data.resize((size_t) n_embd);
+                            if (!llama_get_captured_activation(ctx_tgt, L, cur_pos - 1, t.data.data(), (size_t) n_embd)) {
+                                send_error(task, string_format("capture missing activation for layer %d", L), ERROR_TYPE_SERVER);
+                                return;
+                            }
+                            tensors.push_back(std::move(t));
+                        }
+                        captured_done = true;
+                        break;
+                    }
+
+                    const float * logits = llama_get_logits_ith(ctx_tgt, -1);
+                    int32_t best = 0;
+                    float best_v = logits[0];
+                    for (int32_t v = 1; v < n_vocab; ++v) {
+                        if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+                    }
+                    next_tok = (llama_token) best;
+                }
+                if (!captured_done) {
+                    send_error(task, "capture after_think did not complete", ERROR_TYPE_SERVER);
+                    return;
+                }
+                continue;
+            }
+
+            // Resolve prompt-only capture positions
+            std::vector<int32_t> target_positions;
+            bool single_pos = true;
+            if (req.position_is_int) {
+                int32_t idx = req.position_int < 0 ? (T + req.position_int) : req.position_int;
+                idx = std::clamp<int32_t>(idx, 0, T - 1);
+                target_positions.push_back(idx);
+                single_pos = true;
+            } else if (req.position_str == "last_prompt_token" || req.position_str == "last") {
+                target_positions.push_back(T - 1);
+                single_pos = true;
+            } else if (req.position_str == "all") {
+                target_positions.resize(T);
+                for (int32_t i = 0; i < T; ++i) target_positions[i] = i;
+                single_pos = false;
+            } else if (req.position_str.rfind("sample_", 0) == 0) {
+                int32_t K = 1;
+                try {
+                    K = std::stoi(req.position_str.substr(7));
+                } catch (...) {
+                    send_error(task, "invalid sample_K position: " + req.position_str, ERROR_TYPE_INVALID_REQUEST);
+                    return;
+                }
+                if (K <= 0) {
+                    send_error(task, "sample_K requires K > 0", ERROR_TYPE_INVALID_REQUEST);
+                    return;
+                }
+                const int32_t n_take = std::min<int32_t>(K, T);
+                target_positions.reserve(n_take);
+                if (n_take == 1) {
+                    target_positions.push_back(0);
+                } else {
+                    for (int32_t i = 0; i < n_take; ++i) {
+                        const int32_t p = (int32_t) std::floor((double) i * (double) (T - 1) / (double) (n_take - 1));
+                        target_positions.push_back(std::clamp<int32_t>(p, 0, T - 1));
+                    }
+                }
+                single_pos = false;
+            } else {
+                send_error(task, "unsupported position mode: " + req.position_str, ERROR_TYPE_INVALID_REQUEST);
+                return;
+            }
+
+            // Build sorted unique positions to capture (preserve original order for duplicate indices if any)
+            std::vector<int32_t> unique_pos = target_positions;
+            std::sort(unique_pos.begin(), unique_pos.end());
+            unique_pos.erase(std::unique(unique_pos.begin(), unique_pos.end()), unique_pos.end());
+
+            // Map: layer_id -> pos -> float[n_embd]
+            std::unordered_map<int32_t, std::unordered_map<int32_t, std::vector<float>>> captured;
+            for (int32_t L : req.layers) {
+                captured[L].reserve(unique_pos.size());
+            }
+
+            sync_glp();
+
+            size_t upos_cursor = 0;
+            for (int32_t off = 0; off < T; ) {
+                int32_t chunk = std::min<int32_t>(n_batch_max, T - off);
+
+                // Cap number of captured/output rows in this chunk to max_out_per_chunk
+                std::vector<int32_t> chunk_cap;
+                size_t scan = upos_cursor;
+                while (scan < unique_pos.size() && unique_pos[scan] < off + chunk) {
+                    if ((int32_t) chunk_cap.size() >= max_out_per_chunk) {
+                        chunk = unique_pos[scan] - off;
+                        break;
+                    }
+                    chunk_cap.push_back(unique_pos[scan]);
+                    ++scan;
+                }
+                GGML_ASSERT(chunk > 0);
+
+                if (!chunk_cap.empty()) {
+                    llama_set_capture_plan(ctx_tgt, req.layers.data(), req.layers.size(), chunk_cap.data(), chunk_cap.size());
+                } else {
+                    llama_clear_capture_plan(ctx_tgt);
+                }
+
+                llama_batch b = llama_batch_init(chunk, 0, 1);
+                b.n_tokens = chunk;
+                size_t cap_idx = 0;
+                for (int32_t j = 0; j < chunk; ++j) {
+                    const int32_t seq_pos = off + j;
+                    b.token[j]     = tokens[seq_pos];
+                    b.pos[j]       = seq_pos;
+                    b.n_seq_id[j]  = 1;
+                    b.seq_id[j][0] = 0;
+                    bool need_out = false;
+                    if (cap_idx < chunk_cap.size() && chunk_cap[cap_idx] == seq_pos) {
+                        need_out = true;
+                        ++cap_idx;
+                    }
+                    // Mark captured rows as output so final layer L_{N-1} never drops them via inp_out_ids
+                    b.logits[j] = need_out ? 1 : 0;
+                }
+
+                const int rc = llama_decode(ctx_tgt, b);
+                llama_batch_free(b);
+                if (rc != 0) {
+                    send_error(task, string_format("capture decode failed (rc=%d)", rc), ERROR_TYPE_SERVER);
+                    return;
+                }
+                maybe_latch_gate();
+
+                if (!chunk_cap.empty()) {
+                    for (int32_t L : req.layers) {
+                        auto & lmap = captured[L];
+                        for (int32_t p_cap : chunk_cap) {
+                            std::vector<float> row((size_t) n_embd);
+                            if (!llama_get_captured_activation(ctx_tgt, L, p_cap, row.data(), (size_t) n_embd)) {
+                                send_error(task, string_format("capture readback missing at layer %d pos %d", L, p_cap), ERROR_TYPE_SERVER);
+                                return;
+                            }
+                            lmap[p_cap] = std::move(row);
+                        }
+                    }
+                }
+
+                upos_cursor = scan;
+                off += chunk;
+            }
+
+            // Assemble tensors in exact requested target_positions order
+            for (int32_t L : req.layers) {
+                server_glp_st_tensor t;
+                t.name = string_format("p%zu.layer.%d.residual_stream_post_layer", pi, L);
+                if (single_pos) {
+                    t.shape = is_per_stream ? std::vector<int64_t>{1, n_embd} : std::vector<int64_t>{n_embd};
+                    t.data  = captured[L].at(target_positions[0]);
+                } else {
+                    const int64_t K = (int64_t) target_positions.size();
+                    t.shape = is_per_stream ? std::vector<int64_t>{K, 1, n_embd} : std::vector<int64_t>{K, n_embd};
+                    t.data.resize((size_t) K * (size_t) n_embd);
+                    for (size_t r = 0; r < target_positions.size(); ++r) {
+                        const auto & row = captured[L].at(target_positions[r]);
+                        std::memcpy(t.data.data() + r * (size_t) n_embd, row.data(), (size_t) n_embd * sizeof(float));
+                    }
+                }
+                tensors.push_back(std::move(t));
+            }
+        }
+
+        const double elapsed_ms = (double) (ggml_time_us() - t_start) / 1000.0;
+        json tc_json = json::array();
+        for (int32_t tc : token_counts) tc_json.push_back(tc);
+
+        std::map<std::string, std::string> meta_map;
+        meta_map["quant_sha256"]   = diag_quant_sha256;
+        meta_map["kv_cache_quant"] = diag_kv_cache_quant;
+        meta_map["stream_mode"]    = req.stream_mode;
+        meta_map["position"]       = req.position_is_int ? std::to_string(req.position_int) : req.position_str;
+        meta_map["token_counts"]   = tc_json.dump();
+        meta_map["elapsed_ms"]     = string_format("%.3f", elapsed_ms);
+
+        auto res = std::make_unique<server_task_result_diag_capture>();
+        res->id = task.id;
+        res->safetensors_bytes = server_glp_serialize_safetensors(tensors, meta_map);
+        queue_results.send(std::move(res));
+    }
+
+    void run_diag_logprobs(const server_task & task) {
+        const int64_t t_start = ggml_time_us();
+        const auto & req = task.diag_logprobs;
+
+        struct diag_guard {
+            llama_context * ctx;
+            server_slot * slot0;
+            ~diag_guard() {
+                if (ctx) {
+                    llama_clear_capture_plan(ctx);
+                    llama_set_glp_vector(ctx, nullptr, -1, -1, 1.0f, false);
+                }
+                if (slot0) {
+                    slot0->prompt_clear();
+                }
+            }
+        } guard { ctx_tgt, slots.empty() ? nullptr : &slots[0] };
+
+        if (!slots.empty()) {
+            slots[0].prompt_clear();
+        } else {
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), 0, -1, -1);
+        }
+
+        common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
+        llama_set_embeddings(ctx_tgt, false);
+        llama_clear_capture_plan(ctx_tgt);
+
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        const int32_t n_batch_max = std::max<int32_t>(1, llama_n_batch(ctx_tgt));
+        const int32_t max_out_per_chunk = std::min<int32_t>(n_batch_max, 64);
+
+        const int32_t T_prompt = (int32_t) req.prompt_tokens.size();
+        if (T_prompt <= 0) {
+            send_error(task, "logprobs requires non-empty prompt", ERROR_TYPE_INVALID_REQUEST);
+            return;
+        }
+
+        std::vector<llama_token> full_ids;
+        std::vector<int32_t> scored_logit_pos;
+        std::vector<llama_token> scored_target_tok; // -1 means use argmax
+        int32_t steer_from_pos = -1;
+        int32_t gate_eval_pos  = -1;
+
+        llama_glp_info ginfo = {};
+        if (req.cvec) {
+            llama_glp_get_info(req.cvec.get(), &ginfo);
+        }
+        const bool is_decode_only = (req.cvec && ginfo.apply_scope == 1);
+        const bool has_gate       = (req.cvec && ginfo.has_gate);
+        const int32_t max_pos     = std::max<int32_t>(1, req.max_positions);
+
+        if (!req.cont_tokens.empty()) {
+            const int32_t n_score = std::min<int32_t>((int32_t) req.cont_tokens.size(), max_pos);
+            full_ids = req.prompt_tokens;
+            // Only need cont_tokens[0..n_score-2] in forward pass to predict cont_tokens[0..n_score-1]
+            for (int32_t i = 0; i + 1 < n_score; ++i) {
+                full_ids.push_back(req.cont_tokens[i]);
+            }
+            for (int32_t i = 0; i < n_score; ++i) {
+                scored_logit_pos.push_back(T_prompt - 1 + i);
+                scored_target_tok.push_back(req.cont_tokens[i]);
+            }
+            steer_from_pos = is_decode_only ? std::max<int32_t>(0, T_prompt - 1) : -1;
+            gate_eval_pos  = has_gate
+                ? server_glp_resolve_gate_eval_pos(vocab, req.prompt_tokens, std::max<int32_t>(0, T_prompt - 1)) : -1;
+        } else if (req.include_prompt_nll) {
+            full_ids = req.prompt_tokens;
+            if (T_prompt == 1) {
+                scored_logit_pos.push_back(0);
+                scored_target_tok.push_back(-1);
+            } else {
+                const int32_t n_score = std::min<int32_t>(T_prompt - 1, max_pos);
+                const int32_t start = T_prompt - n_score - 1;
+                for (int32_t i = 0; i < n_score; ++i) {
+                    scored_logit_pos.push_back(start + i);
+                    scored_target_tok.push_back(full_ids[start + i + 1]);
+                }
+            }
+            // Per GLP v5 spec: unsplit whole-sequence NLL uses steer_from_pos = 0
+            steer_from_pos = is_decode_only ? 0 : -1;
+            gate_eval_pos  = has_gate
+                ? server_glp_resolve_gate_eval_pos(vocab, req.prompt_tokens, std::max<int32_t>(0, T_prompt - 1)) : -1;
+        } else {
+            full_ids = req.prompt_tokens;
+            scored_logit_pos.push_back(T_prompt - 1);
+            scored_target_tok.push_back(-1);
+            // Per GLP v5 spec: prompt-only single last-token logprobs steers T - 1
+            steer_from_pos = is_decode_only ? std::max<int32_t>(0, T_prompt - 1) : -1;
+            gate_eval_pos  = has_gate
+                ? server_glp_resolve_gate_eval_pos(vocab, req.prompt_tokens, std::max<int32_t>(0, T_prompt - 1)) : -1;
+        }
+
+        const int32_t total_len = (int32_t) full_ids.size();
+        if (total_len >= n_ctx) {
+            send_error(task, string_format("logprobs sequence length %d exceeds n_ctx %d", total_len, n_ctx), ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+            return;
+        }
+
+        bool gate_latched = !has_gate;
+        float gate_scale  = 1.0f;
+        auto sync_glp = [&]() {
+            if (req.cvec) {
+                llama_set_glp_vector(ctx_tgt, req.cvec.get(), steer_from_pos,
+                        gate_latched ? -1 : gate_eval_pos, gate_scale, gate_latched);
+            } else {
+                llama_set_glp_vector(ctx_tgt, nullptr, -1, -1, 1.0f, false);
+            }
+        };
+        sync_glp();
+
+        const int32_t top_k = std::clamp<int32_t>(req.top_k, 1, n_vocab);
+        json positions_json = json::array();
+        double sum_nll = 0.0;
+        size_t score_cursor = 0;
+
+        for (int32_t off = 0; off < total_len; ) {
+            int32_t chunk = std::min<int32_t>(n_batch_max, total_len - off);
+
+            std::vector<size_t> chunk_score_indices;
+            size_t scan = score_cursor;
+            while (scan < scored_logit_pos.size() && scored_logit_pos[scan] < off + chunk) {
+                if ((int32_t) chunk_score_indices.size() >= max_out_per_chunk) {
+                    chunk = scored_logit_pos[scan] - off;
+                    break;
+                }
+                chunk_score_indices.push_back(scan);
+                ++scan;
+            }
+            GGML_ASSERT(chunk > 0);
+
+            llama_batch b = llama_batch_init(chunk, 0, 1);
+            b.n_tokens = chunk;
+            size_t sc_i = 0;
+            for (int32_t j = 0; j < chunk; ++j) {
+                const int32_t seq_pos = off + j;
+                b.token[j]     = full_ids[seq_pos];
+                b.pos[j]       = seq_pos;
+                b.n_seq_id[j]  = 1;
+                b.seq_id[j][0] = 0;
+                bool need_out = false;
+                if (sc_i < chunk_score_indices.size() && scored_logit_pos[chunk_score_indices[sc_i]] == seq_pos) {
+                    need_out = true;
+                    ++sc_i;
+                }
+                b.logits[j] = need_out ? 1 : 0;
+            }
+
+            const int rc = llama_decode(ctx_tgt, b);
+            llama_batch_free(b);
+            if (rc != 0) {
+                send_error(task, string_format("logprobs decode failed (rc=%d)", rc), ERROR_TYPE_SERVER);
+                return;
+            }
+            if (req.cvec && has_gate && !gate_latched) {
+                float g_val = 1.0f;
+                if (llama_get_glp_gate_result(ctx_tgt, &g_val)) {
+                    gate_scale   = g_val;
+                    gate_latched = true;
+                    sync_glp();
+                }
+            }
+
+            for (size_t s_idx : chunk_score_indices) {
+                const int32_t batch_idx = scored_logit_pos[s_idx] - off;
+                const float * logits = llama_get_logits_ith(ctx_tgt, batch_idx);
+                if (!logits) {
+                    send_error(task, "logprobs: missing logits row", ERROR_TYPE_SERVER);
+                    return;
+                }
+
+                // Exact FP64 log_softmax
+                double max_l = -1e300;
+                int32_t argmax_id = 0;
+                for (int32_t v = 0; v < n_vocab; ++v) {
+                    const double lv = (double) logits[v];
+                    if (lv > max_l) {
+                        max_l = lv;
+                        argmax_id = v;
+                    }
+                }
+                double sum_exp = 0.0;
+                for (int32_t v = 0; v < n_vocab; ++v) {
+                    sum_exp += std::exp((double) logits[v] - max_l);
+                }
+                const double lse = max_l + std::log(sum_exp);
+
+                const llama_token tok_id = (scored_target_tok[s_idx] >= 0) ? scored_target_tok[s_idx] : (llama_token) argmax_id;
+                const double tok_lp = (double) logits[tok_id] - lse;
+                sum_nll += -tok_lp;
+
+                // Fixed-support target_token_ids or top_k
+                std::vector<int32_t> out_ids;
+                std::vector<double>  out_lps;
+                bool used_fixed = false;
+                if (req.has_target_token_ids && !req.target_token_ids.empty()) {
+                    const size_t row_i = std::min<size_t>(s_idx, req.target_token_ids.size() - 1);
+                    std::unordered_set<int32_t> seen;
+                    for (llama_token tid : req.target_token_ids[row_i]) {
+                        if (tid >= 0 && tid < n_vocab && seen.insert(tid).second) {
+                            out_ids.push_back(tid);
+                            out_lps.push_back((double) logits[tid] - lse);
+                        }
+                    }
+                    used_fixed = !out_ids.empty();
+                }
+
+                if (!used_fixed) {
+                    std::vector<int32_t> order(n_vocab);
+                    for (int32_t v = 0; v < n_vocab; ++v) order[v] = v;
+                    std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
+                            [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+                    out_ids.reserve(top_k);
+                    out_lps.reserve(top_k);
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        out_ids.push_back(order[k]);
+                        out_lps.push_back((double) logits[order[k]] - lse);
+                    }
+                }
+
+                json ids_j = json::array();
+                json lps_j = json::array();
+                for (size_t k = 0; k < out_ids.size(); ++k) {
+                    ids_j.push_back(out_ids[k]);
+                    lps_j.push_back(out_lps[k]);
+                }
+                positions_json.push_back(json{
+                    {"token_id",       (int32_t) tok_id},
+                    {"token_logprob",  tok_lp},
+                    {"top_k_ids",      std::move(ids_j)},
+                    {"top_k_logprobs", std::move(lps_j)},
+                });
+            }
+
+            score_cursor = scan;
+            off += chunk;
+        }
+
+        const size_t n_scored = positions_json.size();
+        const double mean_nll = n_scored > 0 ? (sum_nll / (double) n_scored) : 0.0;
+        const double elapsed_ms = (double) (ggml_time_us() - t_start) / 1000.0;
+
+        auto res = std::make_unique<server_task_result_diag_logprobs>();
+        res->id = task.id;
+        res->data = json{
+            {"num_tokens", (int32_t) n_scored},
+            {"mean_nll",   mean_nll},
+            {"positions",  std::move(positions_json)},
+            {"elapsed_ms", elapsed_ms},
+        };
+        queue_results.send(std::move(res));
     }
 
     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
@@ -7277,7 +7923,7 @@ void server_routes::init_routes() {
     };
 
     //
-    // Control vectors (GLP Tier 1)
+    // Control vectors (GLP Tier 1) & hidden-state diagnostics (Tier 2)
     //
 
     this->get_control_vectors = [this](const server_http_req &) {
@@ -7286,6 +7932,321 @@ void server_routes::init_routes() {
         return res;
     };
 
+    this->get_diagnostics_info = [this](const server_http_req &) {
+        auto res = create_response();
+        json tags = json::array();
+        for (const auto & t : ctx_server.diag_reasoning_tags) {
+            tags.push_back(t);
+        }
+        res->ok(json{
+            {"protocol_version",       1},
+            {"engine",                 "llama.cpp"},
+            {"engine_version",         meta->build_info},
+            {"server",                 "llama-server"},
+            {"model_id",               meta->model_name},
+            {"quant_sha256",           ctx_server.diag_quant_sha256},
+            {"quant_spec",             meta->model_ftype},
+            {"num_layers",             llama_model_n_layer(ctx_server.model_tgt)},
+            {"hidden_size",            llama_model_n_embd(ctx_server.model_tgt)},
+            {"num_streams",            1},
+            {"kv_cache_quant",         ctx_server.diag_kv_cache_quant},
+            {"context_length",         meta->slot_n_ctx},
+            {"supported_sites",        json::array({"residual_stream_post_layer"})},
+            {"supported_stream_modes", json::array({"single", "mean", "per_stream", "concat"})},
+            {"chat_template_sha256",   ctx_server.diag_chat_template_sha256},
+            {"chat_template",          ctx_server.diag_chat_template},
+            {"reasoning_tags",         std::move(tags)},
+        });
+        return res;
+    };
+
+    this->post_diagnostics_control_vectors = [this](const server_http_req & req) {
+        auto res = create_response();
+        std::string name = req.get_param("name");
+        const uint8_t * raw_ptr = nullptr;
+        size_t raw_len = 0;
+
+        if (!req.files.empty()) {
+            // multipart/form-data upload
+            if (name.empty() && !req.body.empty()) {
+                try {
+                    const json form = json::parse(req.body);
+                    name = json_value(form, "name", std::string());
+                } catch (...) {}
+            }
+            auto fit = req.files.find("file");
+            if (fit == req.files.end()) {
+                fit = req.files.begin();
+            }
+            raw_ptr = fit->second.data.data();
+            raw_len = fit->second.data.size();
+        } else {
+            // application/octet-stream upload
+            if (name.empty()) {
+                for (const auto & [hk, hv] : req.headers) {
+                    std::string low = hk;
+                    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                    if (low == "x-control-vector-name") {
+                        name = hv;
+                        break;
+                    }
+                }
+            }
+            raw_ptr = reinterpret_cast<const uint8_t *>(req.body.data());
+            raw_len = req.body.size();
+        }
+
+        if (name.empty()) {
+            res->error(format_error_response("missing control vector name (?name=..., X-Control-Vector-Name header, or multipart 'name' field)", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!raw_ptr || raw_len == 0) {
+            res->error(format_error_response("empty control vector payload", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        server_glp_entry entry;
+        std::string err;
+        if (!ctx_server.glp_store.register_bytes(name, raw_ptr, raw_len, /*ephemeral=*/true, entry, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        json layers_j = json::array();
+        for (int32_t L : entry.layers) layers_j.push_back(L);
+        json warns_j = json::array();
+        for (const auto & w : entry.warnings) warns_j.push_back(w);
+
+        res->ok(json{
+            {"name",                entry.name},
+            {"content_sha256",      std::string(entry.info.content_sha256)},
+            {"runtime_digest",      std::string(entry.info.runtime_digest)},
+            {"layers",              std::move(layers_j)},
+            {"cache_isolated",      true},
+            {"provenance_warnings", std::move(warns_j)},
+        });
+        return res;
+    };
+
+    this->delete_diagnostics_control_vector = [this](const server_http_req & req) {
+        auto res = create_response();
+        const std::string name = req.get_param("name");
+        if (name.empty() || !ctx_server.glp_store.remove(name)) {
+            res->error(format_error_response("control vector not found: " + name, ERROR_TYPE_NOT_FOUND));
+            return res;
+        }
+        res->ok(json{{"deleted", true}});
+        return res;
+    };
+
+    this->post_diagnostics_capture = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+
+        if (!body.contains("prompts") || !body.at("prompts").is_array() || body.at("prompts").empty()) {
+            res->error(format_error_response("'prompts' must be a non-empty array", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        const bool tokenized = json_value(body, "tokenized", false);
+        const std::string stream_mode = json_value(body, "stream_mode", std::string("single"));
+        if (stream_mode != "single" && stream_mode != "mean" && stream_mode != "per_stream" && stream_mode != "concat") {
+            res->error(format_error_response("unsupported stream_mode: " + stream_mode, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        if (body.contains("sites") && body.at("sites").is_array()) {
+            for (const auto & s : body.at("sites")) {
+                if (!s.is_string() || s.get<std::string>() != "residual_stream_post_layer") {
+                    res->error(format_error_response("only site 'residual_stream_post_layer' is supported", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+        }
+
+        const int32_t n_layer = llama_model_n_layer(ctx_server.model_tgt);
+        const int32_t n_vocab = llama_vocab_n_tokens(ctx_server.vocab);
+        std::vector<int32_t> layers;
+        if (!body.contains("layers") || body.at("layers").is_null()) {
+            layers.resize(n_layer);
+            for (int32_t l = 0; l < n_layer; ++l) layers[l] = l;
+        } else if (body.at("layers").is_array()) {
+            for (const auto & item : body.at("layers")) {
+                const int32_t l = item.get<int32_t>();
+                if (l < 0 || l >= n_layer) {
+                    res->error(format_error_response(string_format("layer %d out of range [0, %d)", l, n_layer), ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                layers.push_back(l);
+            }
+            std::sort(layers.begin(), layers.end());
+            layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+            if (layers.empty()) {
+                res->error(format_error_response("'layers' array must not be empty", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        } else {
+            res->error(format_error_response("'layers' must be an array of integers or null", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        server_glp_handle_ptr cvec;
+        std::string digest;
+        {
+            int cv_status = 200;
+            std::string cv_err;
+            if (!ctx_server.glp_store.resolve_tier2(body, cvec, digest, cv_status, cv_err)) {
+                res->error(format_error_response(cv_err, cv_status == 404 ? ERROR_TYPE_NOT_FOUND : ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+
+        server_task task(SERVER_TASK_TYPE_DIAG_CAPTURE);
+        task.id = res->rd.get_new_id();
+        task.diag_capture.layers           = std::move(layers);
+        task.diag_capture.stream_mode      = stream_mode;
+        task.diag_capture.max_think_tokens = json_value(body, "max_think_tokens", 1400);
+        task.diag_capture.cvec             = std::move(cvec);
+
+        if (body.contains("position") && !body.at("position").is_null()) {
+            const json & pos_j = body.at("position");
+            if (pos_j.is_number_integer()) {
+                task.diag_capture.position_is_int = true;
+                task.diag_capture.position_int    = pos_j.get<int32_t>();
+            } else if (pos_j.is_string()) {
+                task.diag_capture.position_str = pos_j.get<std::string>();
+            } else {
+                res->error(format_error_response("'position' must be a string or integer", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+
+        for (const auto & p : body.at("prompts")) {
+            std::vector<llama_token> toks;
+            if (tokenized) {
+                json id_arr = p.is_string() ? json::parse(p.get<std::string>()) : p;
+                if (!id_arr.is_array()) {
+                    res->error(format_error_response("tokenized prompt must be a JSON integer array", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                for (const auto & tid : id_arr) {
+                    const llama_token t = (llama_token) tid.get<int32_t>();
+                    if (t < 0 || t >= n_vocab) {
+                        res->error(format_error_response(string_format("token id %d out of vocab range", (int) t), ERROR_TYPE_INVALID_REQUEST));
+                        return res;
+                    }
+                    toks.push_back(t);
+                }
+            } else {
+                if (!p.is_string()) {
+                    res->error(format_error_response("each prompt must be a string", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                toks = common_tokenize(ctx_server.vocab, p.get<std::string>(), /*add_special=*/false, /*parse_special=*/true);
+            }
+            if (toks.empty()) {
+                const llama_token bos = llama_vocab_bos(ctx_server.vocab);
+                if (bos != LLAMA_TOKEN_NULL) {
+                    toks.push_back(bos);
+                } else {
+                    res->error(format_error_response("prompt tokenized to 0 tokens", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+            task.diag_capture.prompt_tokens.push_back(std::move(toks));
+        }
+
+        res->rd.post_task(std::move(task));
+        auto result = res->rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        auto * cap_res = dynamic_cast<server_task_result_diag_capture *>(result.get());
+        GGML_ASSERT(cap_res != nullptr);
+        res->status       = 200;
+        res->content_type = "application/octet-stream";
+        res->data         = std::move(cap_res->safetensors_bytes);
+        return res;
+    };
+
+    this->post_diagnostics_logprobs = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+
+        if (!body.contains("prompt") || !body.at("prompt").is_string()) {
+            res->error(format_error_response("'prompt' must be a string", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        server_glp_handle_ptr cvec;
+        std::string digest;
+        {
+            int cv_status = 200;
+            std::string cv_err;
+            if (!ctx_server.glp_store.resolve_tier2(body, cvec, digest, cv_status, cv_err)) {
+                res->error(format_error_response(cv_err, cv_status == 404 ? ERROR_TYPE_NOT_FOUND : ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+
+        server_task task(SERVER_TASK_TYPE_DIAG_LOGPROBS);
+        task.id = res->rd.get_new_id();
+        task.diag_logprobs.prompt_tokens = common_tokenize(
+                ctx_server.vocab, body.at("prompt").get<std::string>(), /*add_special=*/false, /*parse_special=*/true);
+        if (task.diag_logprobs.prompt_tokens.empty()) {
+            const llama_token bos = llama_vocab_bos(ctx_server.vocab);
+            if (bos != LLAMA_TOKEN_NULL) {
+                task.diag_logprobs.prompt_tokens.push_back(bos);
+            } else {
+                res->error(format_error_response("prompt tokenized to 0 tokens", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+        if (body.contains("continuation") && body.at("continuation").is_string()) {
+            const std::string cont_s = body.at("continuation").get<std::string>();
+            if (!cont_s.empty()) {
+                task.diag_logprobs.cont_tokens = common_tokenize(
+                        ctx_server.vocab, cont_s, /*add_special=*/false, /*parse_special=*/true);
+            }
+        }
+        task.diag_logprobs.top_k              = json_value(body, "top_k", 64);
+        task.diag_logprobs.max_positions      = json_value(body, "max_positions", 50);
+        task.diag_logprobs.include_prompt_nll = json_value(body, "include_prompt_nll", false);
+        task.diag_logprobs.cvec               = std::move(cvec);
+
+        if (body.contains("target_token_ids") && !body.at("target_token_ids").is_null()) {
+            if (!body.at("target_token_ids").is_array()) {
+                res->error(format_error_response("'target_token_ids' must be an array of integer arrays or null", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            task.diag_logprobs.has_target_token_ids = true;
+            for (const auto & row : body.at("target_token_ids")) {
+                std::vector<llama_token> r;
+                if (row.is_array()) {
+                    for (const auto & tid : row) {
+                        r.push_back((llama_token) tid.get<int32_t>());
+                    }
+                }
+                task.diag_logprobs.target_token_ids.push_back(std::move(r));
+            }
+        }
+
+        res->rd.post_task(std::move(task));
+        auto result = res->rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {

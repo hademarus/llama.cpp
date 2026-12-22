@@ -33,6 +33,12 @@ struct server_glp_entry {
     bool                      is_ephemeral = false;
 };
 
+struct server_glp_st_tensor {
+    std::string          name;
+    std::vector<int64_t> shape;
+    std::vector<float>   data;
+};
+
 class server_glp_store {
 public:
     server_glp_store() = default;
@@ -75,6 +81,14 @@ public:
             int & out_http_status,
             std::string & out_err) const;
 
+    // Tier 2 resolution (diagnostics endpoints): NEVER inherits default_control_vector.
+    bool resolve_tier2(
+            const json & req_body,
+            server_glp_handle_ptr & out_vec,
+            std::string & out_digest,
+            int & out_http_status,
+            std::string & out_err) const;
+
 private:
     bool lookup_spec_locked(
             const std::string & spec,
@@ -104,3 +118,19 @@ int32_t server_glp_resolve_gate_eval_pos(
         const llama_vocab * vocab,
         const std::vector<llama_token> & tokens,
         int32_t fallback_pos);
+
+// Serialize FP32 tensors + string metadata into a standard binary .safetensors buffer.
+std::string server_glp_serialize_safetensors(
+        const std::vector<server_glp_st_tensor> & tensors,
+        const std::map<std::string, std::string> & metadata);
+
+// Fast deterministic SHA-256 fingerprint for GGUF files (first 1 MiB + last 1 MiB + file size)
+// and arbitrary UTF-8 strings (e.g. chat templates).
+std::string server_glp_sha256_string(const std::string & text);
+std::string server_glp_file_fingerprint_sha256(const std::string & path);
+
+// Human-readable KV cache quant string (e.g. "f16", "q8_0", "q4_0").
+std::string server_glp_kv_quant_str(ggml_type type_k, ggml_type type_v);
+
+// Detect reasoning tag pair from a Jinja chat template (e.g. ["<think>", "</think>"]).
+std::vector<std::string> server_glp_detect_reasoning_tags(const std::string & chat_template);

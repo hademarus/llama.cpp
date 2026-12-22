@@ -164,6 +164,84 @@ bool is_whitespace_only(const std::string & s) {
 
 } // namespace
 
+std::string server_glp_sha256_string(const std::string & text) {
+    sha256_ctx ctx;
+    ctx.init();
+    ctx.update(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+    return ctx.final_hex();
+}
+
+std::string server_glp_file_fingerprint_sha256(const std::string & path) {
+    if (path.empty()) {
+        return "";
+    }
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        return "";
+    }
+    const std::streamoff sz = ifs.tellg();
+    if (sz < 0) {
+        return "";
+    }
+    const uint64_t file_size = static_cast<uint64_t>(sz);
+    constexpr uint64_t kChunk = 1024ull * 1024ull;
+
+    sha256_ctx ctx;
+    ctx.init();
+    uint8_t le_size[8];
+    for (int i = 0; i < 8; ++i) {
+        le_size[i] = static_cast<uint8_t>((file_size >> (8 * i)) & 0xffu);
+    }
+    ctx.update(le_size, 8);
+
+    std::vector<uint8_t> buf(static_cast<size_t>(std::min<uint64_t>(file_size, kChunk)));
+    ifs.seekg(0, std::ios::beg);
+    if (!buf.empty()) {
+        ifs.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const size_t got = static_cast<size_t>(ifs.gcount());
+        ctx.update(buf.data(), got);
+    }
+    if (file_size > kChunk) {
+        const uint64_t tail_off = file_size - kChunk;
+        ifs.seekg(static_cast<std::streamoff>(tail_off), std::ios::beg);
+        buf.resize(static_cast<size_t>(kChunk));
+        ifs.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const size_t got = static_cast<size_t>(ifs.gcount());
+        ctx.update(buf.data(), got);
+    }
+    return ctx.final_hex();
+}
+
+std::string server_glp_kv_quant_str(ggml_type type_k, ggml_type type_v) {
+    const char * nk = ggml_type_name(type_k);
+    const char * nv = ggml_type_name(type_v);
+    std::string sk = nk ? nk : "f16";
+    std::string sv = nv ? nv : "f16";
+    auto to_lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        return s;
+    };
+    sk = to_lower(sk);
+    sv = to_lower(sv);
+    return (sk == sv) ? sk : (sk + "/" + sv);
+}
+
+std::vector<std::string> server_glp_detect_reasoning_tags(const std::string & chat_template) {
+    if (chat_template.find("<think>") != std::string::npos &&
+        chat_template.find("</think>") != std::string::npos) {
+        return {"<think>", "</think>"};
+    }
+    if (chat_template.find("<|channel>thought") != std::string::npos &&
+        chat_template.find("<channel|>") != std::string::npos) {
+        return {"<|channel>thought\n", "<channel|>"};
+    }
+    if (chat_template.find("<|thought|>") != std::string::npos &&
+        chat_template.find("<|/thought|>") != std::string::npos) {
+        return {"<|thought|>", "<|/thought|>"};
+    }
+    return {};
+}
+
 server_glp_entry server_glp_store::make_entry(
         const std::string & name,
         server_glp_handle_ptr handle,
@@ -531,6 +609,32 @@ bool server_glp_store::resolve_tier1(
     return true;
 }
 
+bool server_glp_store::resolve_tier2(
+        const json & req_body,
+        server_glp_handle_ptr & out_vec,
+        std::string & out_digest,
+        int & out_http_status,
+        std::string & out_err) const {
+    out_vec.reset();
+    out_digest.clear();
+    out_http_status = 200;
+    out_err.clear();
+
+    if (!req_body.contains("control_vector") || req_body.at("control_vector").is_null()) {
+        // Tier 2 NEVER inherits default_control_vector
+        return true;
+    }
+    const json & cv = req_body.at("control_vector");
+    if (!cv.is_string()) {
+        out_http_status = 400;
+        out_err = "'control_vector' must be a string or null";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lookup_spec_locked(cv.get<std::string>(), out_vec, out_digest, out_http_status, out_err);
+}
+
 int32_t server_glp_resolve_gate_eval_pos(
         const llama_vocab * vocab,
         const std::vector<llama_token> & tokens,
@@ -594,4 +698,52 @@ int32_t server_glp_resolve_gate_eval_pos(
     }
 
     return std::max<int32_t>(0, fallback_pos);
+}
+
+std::string server_glp_serialize_safetensors(
+        const std::vector<server_glp_st_tensor> & tensors,
+        const std::map<std::string, std::string> & metadata) {
+    json header = json::object();
+    if (!metadata.empty()) {
+        json meta = json::object();
+        for (const auto & [k, v] : metadata) {
+            meta[k] = v;
+        }
+        header["__metadata__"] = std::move(meta);
+    }
+
+    uint64_t offset = 0;
+    for (const auto & t : tensors) {
+        const uint64_t nbytes = static_cast<uint64_t>(t.data.size()) * sizeof(float);
+        json shape = json::array();
+        for (int64_t d : t.shape) {
+            shape.push_back(d);
+        }
+        header[t.name] = json{
+            {"dtype",        "F32"},
+            {"shape",        shape},
+            {"data_offsets", json::array({offset, offset + nbytes})},
+        };
+        offset += nbytes;
+    }
+
+    const std::string header_str = header.dump();
+    const uint64_t header_len = static_cast<uint64_t>(header_str.size());
+
+    std::string out;
+    out.resize(8 + header_str.size() + static_cast<size_t>(offset));
+    for (int i = 0; i < 8; ++i) {
+        out[i] = static_cast<char>((header_len >> (8 * i)) & 0xffu);
+    }
+    std::memcpy(&out[8], header_str.data(), header_str.size());
+
+    size_t write_pos = 8 + header_str.size();
+    for (const auto & t : tensors) {
+        const size_t nbytes = t.data.size() * sizeof(float);
+        if (nbytes > 0) {
+            std::memcpy(&out[write_pos], t.data.data(), nbytes);
+            write_pos += nbytes;
+        }
+    }
+    return out;
 }

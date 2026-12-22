@@ -2143,6 +2143,45 @@ bool llama_context::get_glp_gate_result(float & out_scale) const {
     return true;
 }
 
+void llama_context::set_capture_plan(
+        const int32_t * layers,
+        size_t          n_layers,
+        const int32_t * positions,
+        size_t          n_positions) {
+    capture_results.clear();
+    capture_plan.layers.assign(layers, layers + n_layers);
+    std::sort(capture_plan.layers.begin(), capture_plan.layers.end());
+    capture_plan.layers.erase(std::unique(capture_plan.layers.begin(), capture_plan.layers.end()), capture_plan.layers.end());
+
+    capture_plan.global_positions.assign(positions, positions + n_positions);
+    std::sort(capture_plan.global_positions.begin(), capture_plan.global_positions.end());
+    capture_plan.global_positions.erase(std::unique(capture_plan.global_positions.begin(), capture_plan.global_positions.end()), capture_plan.global_positions.end());
+
+    capture_plan.active = !capture_plan.layers.empty() && !capture_plan.global_positions.empty();
+    capture_plan.version++;
+}
+
+void llama_context::clear_capture_plan() {
+    capture_plan.active = false;
+    capture_plan.layers.clear();
+    capture_plan.global_positions.clear();
+    capture_plan.version++;
+    capture_results.clear();
+}
+
+bool llama_context::get_captured_activation(
+        int32_t layer_id,
+        int32_t global_pos,
+        float * dst,
+        size_t  n_floats) const {
+    auto it = capture_results.find({ layer_id, global_pos });
+    if (it == capture_results.end() || it->second.size() != n_floats) {
+        return false;
+    }
+    std::memcpy(dst, it->second.data(), n_floats * sizeof(float));
+    return true;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2220,16 +2259,34 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    // Read back GLP v6 prompt-latched gate scalar if evaluated in this ubatch
-    if (res->t_glp_gate != nullptr) {
+    if (res->t_glp_gate != nullptr || !res->t_glp_captures.empty()) {
         // graph_compute runs asynchronously; synchronize before reading device outputs back to host
         ggml_backend_sched_synchronize(sched.get());
+    }
+
+    // Read back GLP v6 prompt-latched gate scalar if evaluated in this ubatch
+    if (res->t_glp_gate != nullptr) {
         float g_val = 0.0f;
         ggml_backend_tensor_get(res->t_glp_gate, &g_val, 0, sizeof(float));
         last_glp_gate_scale     = g_val;
         last_glp_gate_evaluated = true;
         cvec->glp.gate_scale    = g_val;
         cvec->glp.gate_latched  = true;
+    }
+
+    // Read back captured post-apply FP32 residual activations if capture plan is active
+    if (!res->t_glp_captures.empty()) {
+        const size_t H = static_cast<size_t>(model.hparams.n_embd);
+        for (const auto & cap : res->t_glp_captures) {
+            if (!cap.tensor || cap.positions.empty()) continue;
+            const size_t n_pos = cap.positions.size();
+            std::vector<float> tmp(H * n_pos);
+            ggml_backend_tensor_get(cap.tensor, tmp.data(), 0, tmp.size() * sizeof(float));
+            for (size_t i = 0; i < n_pos; ++i) {
+                std::vector<float> row(tmp.begin() + i * H, tmp.begin() + (i + 1) * H);
+                capture_results[{ cap.layer_id, cap.positions[i] }] = std::move(row);
+            }
+        }
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -3486,7 +3543,9 @@ llm_graph_params llama_context::graph_params(
         /*.sched       =*/ sched.get(),
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
+        /*.capture_plan =*/ capture_plan.active ? &capture_plan : nullptr,
         /*.cvec_state_version =*/ cvec->glp.version,
+        /*.capture_version    =*/ capture_plan.active ? capture_plan.version : 0,
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
@@ -5530,6 +5589,31 @@ bool llama_get_glp_gate_result(
                              float * out_scale) {
     if (!ctx || !out_scale) return false;
     return ctx->get_glp_gate_result(*out_scale);
+}
+
+void llama_set_capture_plan(
+        struct llama_context * ctx,
+               const int32_t * layers,
+                      size_t   n_layers,
+               const int32_t * positions,
+                      size_t   n_positions) {
+    if (!ctx) return;
+    ctx->set_capture_plan(layers, n_layers, positions, n_positions);
+}
+
+void llama_clear_capture_plan(struct llama_context * ctx) {
+    if (!ctx) return;
+    ctx->clear_capture_plan();
+}
+
+bool llama_get_captured_activation(
+        const struct llama_context * ctx,
+                           int32_t   layer_id,
+                           int32_t   global_pos,
+                             float * dst,
+                            size_t   n_floats) {
+    if (!ctx || !dst) return false;
+    return ctx->get_captured_activation(layer_id, global_pos, dst, n_floats);
 }
 
 //

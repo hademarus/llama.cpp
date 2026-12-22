@@ -33,6 +33,8 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_DIAG_CAPTURE,
+    SERVER_TASK_TYPE_DIAG_LOGPROBS,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -260,6 +262,32 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
+
+    // used by SERVER_TASK_TYPE_DIAG_CAPTURE
+    struct diag_capture_req {
+        std::vector<std::vector<llama_token>> prompt_tokens;
+        std::vector<int32_t>                  layers;
+        std::string                           position_str = "last_prompt_token";
+        bool                                  position_is_int = false;
+        int32_t                               position_int = -1;
+        std::string                           stream_mode = "single";
+        int32_t                               max_think_tokens = 1400;
+        server_glp_handle_ptr                 cvec;
+    };
+    diag_capture_req diag_capture;
+
+    // used by SERVER_TASK_TYPE_DIAG_LOGPROBS
+    struct diag_logprobs_req {
+        std::vector<llama_token>              prompt_tokens;
+        std::vector<llama_token>              cont_tokens;
+        int32_t                               top_k = 64;
+        int32_t                               max_positions = 50;
+        bool                                  include_prompt_nll = false;
+        bool                                  has_target_token_ids = false;
+        std::vector<std::vector<llama_token>> target_token_ids;
+        server_glp_handle_ptr                 cvec;
+    };
+    diag_logprobs_req diag_logprobs;
 
     server_task() = default;
 
@@ -711,4 +739,14 @@ struct server_task_result_router : server_task_result {
     virtual server_task_result * clone() const override {
         return new server_task_result_router(*this);
     }
+};
+
+struct server_task_result_diag_capture : server_task_result {
+    std::string safetensors_bytes;
+    virtual json to_json() override { return json::object(); }
+};
+
+struct server_task_result_diag_logprobs : server_task_result {
+    json data;
+    virtual json to_json() override { return data; }
 };

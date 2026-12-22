@@ -144,8 +144,13 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
-    // Control vectors (GLP Tier 1)
+    // Control vectors (GLP Tier 1) & hidden-state diagnostics (Tier 2)
     server_http_context::handler_t get_control_vectors;
+    server_http_context::handler_t get_diagnostics_info;
+    server_http_context::handler_t post_diagnostics_control_vectors;
+    server_http_context::handler_t delete_diagnostics_control_vector;
+    server_http_context::handler_t post_diagnostics_capture;
+    server_http_context::handler_t post_diagnostics_logprobs;
 
     // to be used in router mode
     json get_model_info() const;

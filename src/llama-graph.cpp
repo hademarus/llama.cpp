@@ -1633,6 +1633,7 @@ void llm_graph_result::reset() {
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
     t_glp_gate    = nullptr;
+    t_glp_captures.clear();
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1708,6 +1709,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_glp_gate != nullptr) {
         ggml_set_output(t_glp_gate);
         ggml_build_forward_expand(gf, t_glp_gate);
+    }
+    for (const auto & cap : t_glp_captures) {
+        if (cap.tensor != nullptr) {
+            ggml_set_output(cap.tensor);
+            ggml_build_forward_expand(gf, cap.tensor);
+        }
     }
 }
 
@@ -1804,6 +1811,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     sched            (params.sched),
     backend_cpu      (params.backend_cpu),
     cvec             (params.cvec),
+    capture_plan     (params.capture_plan),
     loras            (params.loras),
     mctx             (params.mctx),
     cross            (params.cross),
@@ -1844,6 +1852,9 @@ ggml_tensor * llm_graph_context::build_cvec(
         } else {
             cur = cvec->apply_to(ctx0, cur, il);
         }
+    }
+    if (capture_plan && capture_plan->active) {
+        llama_glp_build_capture(ctx0, res, ubatch, cur, il, *capture_plan, t_glp_cap_rows);
     }
     return cur;
 }

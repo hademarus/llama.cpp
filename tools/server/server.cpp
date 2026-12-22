@@ -240,8 +240,13 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     // LoRA adapters hotswap
     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
-    // Control vectors (GLP Tier 1)
+    // Control vectors (GLP Tier 1) & hidden-state diagnostics (Tier 2)
     ctx_http.get ("/v1/control_vectors",                  ex_wrapper(routes.get_control_vectors));
+    ctx_http.get ("/v1/diagnostics/info",                 ex_wrapper(routes.get_diagnostics_info));
+    ctx_http.post("/v1/diagnostics/control_vectors",      ex_wrapper(routes.post_diagnostics_control_vectors));
+    ctx_http.del ("/v1/diagnostics/control_vectors/:name", ex_wrapper(routes.delete_diagnostics_control_vector));
+    ctx_http.post("/v1/diagnostics/capture",              ex_wrapper(routes.post_diagnostics_capture));
+    ctx_http.post("/v1/diagnostics/logprobs",             ex_wrapper(routes.post_diagnostics_logprobs));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
@@ -629,6 +634,11 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.get_lora_adapters                 = models_routes->proxy_get;
     routes.post_lora_adapters                = models_routes->proxy_post;
     routes.get_control_vectors               = models_routes->proxy_get;
+    routes.get_diagnostics_info              = models_routes->proxy_get;
+    routes.post_diagnostics_control_vectors  = models_routes->proxy_post;
+    routes.delete_diagnostics_control_vector = models_routes->proxy_post;
+    routes.post_diagnostics_capture          = models_routes->proxy_post;
+    routes.post_diagnostics_logprobs         = models_routes->proxy_post;
     routes.get_slots                         = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
 

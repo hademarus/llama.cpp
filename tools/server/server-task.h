@@ -10,6 +10,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "server-glp.h"
 #include "mtmd-helper.h"
 
 
@@ -98,6 +99,10 @@ struct task_params {
     int64_t t_max_predict_ms = -1; // if positive, limit the generation phase to this time limit
 
     std::map<int, float> lora; // mapping adapter ID -> scale
+
+    // GLP control vector selection (resolved at HTTP layer)
+    server_glp_handle_ptr cvec;
+    std::string           cvec_digest;
 
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;

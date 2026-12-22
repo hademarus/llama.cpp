@@ -569,6 +569,11 @@ struct common_params {
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
+    // GLP control vector presets for llama-server (Tier 1)
+    std::vector<std::pair<std::string, std::string>> glp_vectors; // --glp-vector NAME=PATH
+    std::string control_vector_dir     = "";                      // --control-vector-dir DIR
+    std::string default_control_vector = "";                      // --default-control-vector NAME
+
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector

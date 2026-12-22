@@ -785,6 +785,97 @@ extern "C" {
                          int32_t   il_end);
 
     //
+    // GLP v1-v6 control vectors & post-layer residual activation capture
+    //
+
+    struct llama_glp_vector_handle;
+
+    struct llama_glp_info {
+        int32_t  layout;            // 0 = llamacpp_add, 1 = glp
+        int32_t  mode;              // 0 = add, 1 = project
+        uint32_t spec_version;
+        uint32_t rank;
+        uint32_t width;
+        float    alpha_default;
+        int32_t  clamp;             // 0 = none, 1 = relu
+        float    clamp_tau;
+        int32_t  stream_convention; // 0=mean, 1=per_stream, 2=concat, 3=single
+        int32_t  apply_scope;       // 0 = all, 1 = decode_only
+        bool     preserve_norm;
+        bool     oblique;
+        bool     is_noop;
+        bool     has_gate;
+        int32_t  gate_layer;
+        uint32_t n_layers;
+        uint32_t n_warnings;
+        char     hook_point[64];
+        char     content_sha256[65];
+        char     runtime_digest[65];
+        char     env_quant_sha256[128];
+        char     env_kv_cache_quant[64];
+    };
+
+    LLAMA_API struct llama_glp_vector_handle * llama_glp_load_bytes(
+            const struct llama_model * model,
+                       const uint8_t * data,
+                              size_t   size,
+                                char * err_buf,
+                              size_t   err_buf_size);
+
+    LLAMA_API struct llama_glp_vector_handle * llama_glp_load_file(
+            const struct llama_model * model,
+                          const char * path,
+                                char * err_buf,
+                              size_t   err_buf_size);
+
+    LLAMA_API struct llama_glp_vector_handle * llama_glp_clone_alpha(
+            const struct llama_model             * model,
+            const struct llama_glp_vector_handle * src,
+                                           float   alpha_override,
+                                            char * err_buf,
+                                          size_t   err_buf_size);
+
+    LLAMA_API void llama_glp_free(struct llama_glp_vector_handle * handle);
+
+    LLAMA_API bool llama_glp_get_info(
+            const struct llama_glp_vector_handle * handle,
+                           struct llama_glp_info * out_info);
+
+    LLAMA_API uint32_t llama_glp_get_layers(
+            const struct llama_glp_vector_handle * handle,
+                                         int32_t * out_layers,
+                                        uint32_t   max_layers);
+
+    LLAMA_API const char * llama_glp_get_warning(
+            const struct llama_glp_vector_handle * handle,
+                                        uint32_t   idx);
+
+    LLAMA_API float llama_glp_eval_gate_cpu(
+            const struct llama_glp_vector_handle * handle,
+                                     const float * h_row);
+
+    LLAMA_API void llama_glp_apply_cpu(
+            const struct llama_glp_vector_handle * handle,
+                                           float * h,
+                                          size_t   n_tokens,
+                                         int32_t   layer_id,
+                                           float   gate_scale);
+
+    // Attach or clear a GLP vector on ctx (passing handle == NULL clears GLP steering).
+    LLAMA_API void llama_set_glp_vector(
+            struct llama_context                 * ctx,
+            const struct llama_glp_vector_handle * handle,
+                                         int32_t   steer_from_pos,
+                                         int32_t   gate_eval_pos,
+                                           float   gate_scale,
+                                            bool   gate_latched);
+
+    // Returns true if the most recent decode evaluated a GLP v6 gate, writing the latched scale to *out_scale.
+    LLAMA_API bool llama_get_glp_gate_result(
+            const struct llama_context * ctx,
+                                 float * out_scale);
+
+    //
     // Memory
     //
 

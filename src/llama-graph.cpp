@@ -1632,6 +1632,7 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_glp_gate    = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1703,6 +1704,10 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
         }
+    }
+    if (t_glp_gate != nullptr) {
+        ggml_set_output(t_glp_gate);
+        ggml_build_forward_expand(gf, t_glp_gate);
     }
 }
 
@@ -1833,7 +1838,14 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
-    return cvec->apply_to(ctx0, cur, il);
+    if (cvec) {
+        if (cvec->glp.active()) {
+            cur = llama_glp_build_layer(ctx0, res, ubatch, cur, il, cvec->glp, t_glp_gate_cur, t_glp_pos_mask);
+        } else {
+            cur = cvec->apply_to(ctx0, cur, il);
+        }
+    }
+    return cur;
 }
 
 ggml_tensor * llm_graph_context::build_hadamard_input(

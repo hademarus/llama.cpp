@@ -5,6 +5,7 @@
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
+#include "server-glp.h"
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -412,8 +413,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, const std::string & cvec_digest_new) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, cvec_digest_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -433,6 +434,15 @@ struct server_slot {
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
+
+    // GLP control vector state for this slot
+    server_glp_handle_ptr cvec;
+    std::string           cvec_digest;
+    int32_t               cvec_steer_from_pos = -1;
+    int32_t               cvec_gate_eval_pos  = -1;
+    float                 cvec_gate_scale     = 1.0f;
+    bool                  cvec_gate_latched   = false;
+    bool                  cvec_has_gate       = false;
 
     // sampling
     json json_schema;
@@ -510,6 +520,15 @@ struct server_slot {
 
         // clear alora start
         alora_invocation_start = -1;
+
+        // clear GLP control vector runtime state (prompt.cvec_digest stays with prompt KV cache)
+        cvec.reset();
+        cvec_digest.clear();
+        cvec_steer_from_pos = -1;
+        cvec_gate_eval_pos  = -1;
+        cvec_gate_scale     = 1.0f;
+        cvec_gate_latched   = false;
+        cvec_has_gate       = false;
 
         // clear multimodal state
         mbatch.reset();
@@ -605,6 +624,22 @@ struct server_slot {
         // TODO: batch them along the sequence dimension, this needs ubatches of sequences with unequal lengths
         if (task->decision.no_batching || other_slot.task->decision.no_batching) {
             return false;
+        }
+
+        if (cvec_digest != other_slot.cvec_digest) {
+            return false;
+        }
+        if (cvec_steer_from_pos != other_slot.cvec_steer_from_pos) {
+            return false;
+        }
+        if (cvec_has_gate != other_slot.cvec_has_gate) {
+            return false;
+        }
+        if (cvec_has_gate) {
+            // Do not batch unlatched gated prefill slots together so gate readback is unambiguous
+            if (!cvec_gate_latched || !other_slot.cvec_gate_latched || cvec_gate_scale != other_slot.cvec_gate_scale) {
+                return false;
+            }
         }
 
         return task->type == other_slot.task->type
@@ -951,6 +986,13 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        other.cvec                = cvec;
+        other.cvec_digest         = cvec_digest;
+        other.cvec_steer_from_pos = cvec_steer_from_pos;
+        other.cvec_gate_eval_pos  = cvec_gate_eval_pos;
+        other.cvec_gate_scale     = cvec_gate_scale;
+        other.cvec_gate_latched   = cvec_gate_latched;
+        other.cvec_has_gate       = cvec_has_gate;
         other.init_sampler();
     }
 };
@@ -1135,6 +1177,9 @@ public:
 
     server_decision_context decision;
 
+    // GLP control vector registry (Tier 1)
+    server_glp_store glp_store;
+
     server_queue    queue_tasks;
     server_response queue_results;
 
@@ -1258,6 +1303,8 @@ private:
 
         spec.reset();
         spec_init.reset();
+
+        glp_store.clear();
 
         ctx_dft   = nullptr;
         model_dft = nullptr;
@@ -1818,6 +1865,15 @@ private:
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
+        // Initialize Tier 1 GLP control vector store
+        {
+            std::string glp_err;
+            if (!glp_store.init(model_tgt, model_name, params_base, "", "", glp_err)) {
+                SRV_ERR("failed to initialize GLP control vectors: %s\n", glp_err.c_str());
+                return false;
+            }
+        }
+
         // propagate new defaults back to caller
         params = params_base;
 
@@ -1933,6 +1989,7 @@ private:
                 /* json_schema           */ params_base.sampling.json_schema
             };
 
+
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
                 auto it = params_base.default_template_kwargs.find("preserve_reasoning");
@@ -2022,7 +2079,7 @@ private:
             return {};
         }
 
-        // the state is only valid for the same adapters, see launch_slot_with_task()
+        // the state is only valid for the same adapters and control vector, see launch_slot_with_task()
         const auto task_loras = get_task_lora(task);
         if (lora_all_alora(task_loras)) {
             return {};
@@ -2034,14 +2091,17 @@ private:
             infos[i].can_donate = other.is_processing()
                 && other.task->type == task.type
                 && can_share_task(*other.task)
-                && are_lora_equal(other.lora, task_loras);
+                && are_lora_equal(other.lora, task_loras)
+                && other.cvec_digest == task.params.cvec_digest
+                && !other.cvec_has_gate;
 
             const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
             infos[i].n_task_done = is_started ? other.prompt.n_tokens() : -1;
         }
 
-        // the cached tokens are kept only if the adapters do not change
-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+        // the cached tokens are kept only if the adapters and control vector do not change
+        const int32_t n_have = (are_lora_equal(slot.lora, task_loras) && slot.prompt.cvec_digest == task.params.cvec_digest)
+            ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
@@ -2064,7 +2124,7 @@ private:
             const bool is_pending = same_task &&
                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
 
-            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
+            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora) && donor.cvec_digest == slot.cvec_digest
                 ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
 
             const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
@@ -2128,7 +2188,7 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.cvec_digest)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2138,7 +2198,7 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.cvec_digest)) {
                     slot.prompt_clear();
                 }
             }
@@ -2263,6 +2323,37 @@ private:
         }
 
         slot.prompt.lora = slot.lora;
+
+        // Isolate KV prefix cache strictly by GLP runtime_digest (Conformance Item 16)
+        if (task.params.cvec_digest != slot.prompt.cvec_digest) {
+            SLT_TRC(slot, "clearing cache for control_vector change (%.12s -> %.12s)\n",
+                    slot.prompt.cvec_digest.c_str(), task.params.cvec_digest.c_str());
+            slot.prompt_clear();
+        }
+        slot.cvec        = task.params.cvec;
+        slot.cvec_digest = task.params.cvec_digest;
+        slot.prompt.cvec_digest = slot.cvec_digest;
+
+        slot.cvec_steer_from_pos = -1;
+        slot.cvec_gate_eval_pos  = -1;
+        slot.cvec_gate_scale     = 1.0f;
+        slot.cvec_gate_latched   = true;
+        slot.cvec_has_gate       = false;
+        if (slot.cvec) {
+            llama_glp_info ginfo = {};
+            llama_glp_get_info(slot.cvec.get(), &ginfo);
+            const int32_t prompt_len = task.n_tokens();
+            if (ginfo.apply_scope == 1) {
+                slot.cvec_steer_from_pos = std::max<int32_t>(0, prompt_len - 1);
+            }
+            if (ginfo.has_gate) {
+                slot.cvec_has_gate      = true;
+                slot.cvec_gate_latched  = false;
+                slot.cvec_gate_scale    = 1.0f;
+                slot.cvec_gate_eval_pos = server_glp_resolve_gate_eval_pos(
+                        vocab, task.tokens.get_text_tokens(), std::max<int32_t>(0, prompt_len - 1));
+            }
+        }
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
@@ -3923,6 +4014,20 @@ private:
             }
 
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+
+            if (slot_batched->cvec) {
+                const int32_t gate_pos = (slot_batched->cvec_has_gate && !slot_batched->cvec_gate_latched)
+                    ? slot_batched->cvec_gate_eval_pos : -1;
+                llama_set_glp_vector(
+                        ctx_tgt,
+                        slot_batched->cvec.get(),
+                        slot_batched->cvec_steer_from_pos,
+                        gate_pos,
+                        slot_batched->cvec_gate_scale,
+                        slot_batched->cvec_gate_latched);
+            } else {
+                llama_set_glp_vector(ctx_tgt, nullptr, -1, -1, 1.0f, false);
+            }
         }
 
         int32_t off_next = 0;
@@ -3940,6 +4045,23 @@ private:
 #endif
 
                 if (ok) {
+                    // Latch GLP v6 gate result if it fired in this sub-batch
+                    if (batch.slot_batched && batch.slot_batched->cvec &&
+                        batch.slot_batched->cvec_has_gate && !batch.slot_batched->cvec_gate_latched) {
+                        float g_val = 1.0f;
+                        if (llama_get_glp_gate_result(ctx_tgt, &g_val)) {
+                            batch.slot_batched->cvec_gate_scale   = g_val;
+                            batch.slot_batched->cvec_gate_latched = true;
+                            llama_set_glp_vector(
+                                    ctx_tgt,
+                                    batch.slot_batched->cvec.get(),
+                                    batch.slot_batched->cvec_steer_from_pos,
+                                    -1,
+                                    g_val,
+                                    true);
+                        }
+                    }
+
                     // move the head of the batch forward with the number of tokens we just processed
                     off_next = off + n_tokens;
 
@@ -4457,6 +4579,11 @@ private:
                                 if (slot.alora_invocation_start > 0) {
                                     SLT_DBG(slot, "only caching to alora invocation start (n_past = %d, alora_invocation_start = %d)\n", n_past, slot.alora_invocation_start);
                                     n_past = std::min(n_past, slot.alora_invocation_start - 1);
+                                }
+
+                                // if a GLP v6 gate is not yet latched, ensure the gate evaluation position is processed
+                                if (slot.cvec_has_gate && !slot.cvec_gate_latched && slot.cvec_gate_eval_pos >= 0) {
+                                    n_past = std::min(n_past, slot.cvec_gate_eval_pos);
                                 }
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
@@ -5757,6 +5884,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         return res;
     }
 
+    // Resolve Tier 1 GLP control vector selection (control_vector field, @alias, or default preset)
+    server_glp_handle_ptr resolved_cvec;
+    std::string           resolved_cvec_digest;
+    {
+        int cv_status = 200;
+        std::string cv_err;
+        if (!ctx_server.glp_store.resolve_tier1(data, resolved_cvec, resolved_cvec_digest, cv_status, cv_err)) {
+            res->error(format_error_response(cv_err, cv_status == 404 ? ERROR_TYPE_NOT_FOUND : ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+    }
+
     int32_t sse_ping_interval = params.sse_ping_interval;
 
     try {
@@ -5809,6 +5948,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     params,
                     meta->logit_bias_eog,
                     data);
+            task.params.cvec        = resolved_cvec;
+            task.params.cvec_digest = resolved_cvec_digest;
 
             task.apply_chat_session(chat_session);
 
@@ -6865,12 +7006,19 @@ void server_routes::init_routes() {
 
     this->get_models = [this](const server_http_req &) {
         auto res = create_response(true);
-        // note: do NOT use ctx_server here, this endpoint must be accessible during sleep
+        // note: do NOT use ctx_server here during sleep
         if (queue_tasks.is_sleeping()) {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_models);
         } else {
-            res->ok(get_res_models(*meta));
+            json models_json = get_res_models(*meta);
+            const auto aliases = ctx_server.glp_store.model_aliases_for_listing(meta->model_name);
+            for (const auto & alias : aliases) {
+                json entry = get_res_model_info(*meta);
+                entry["id"] = alias;
+                models_json["data"].push_back(std::move(entry));
+            }
+            res->ok(models_json);
         }
         return res;
     };
@@ -7127,6 +7275,17 @@ void server_routes::init_routes() {
         res->ok(result->to_json());
         return res;
     };
+
+    //
+    // Control vectors (GLP Tier 1)
+    //
+
+    this->get_control_vectors = [this](const server_http_req &) {
+        auto res = create_response();
+        res->ok(ctx_server.glp_store.list_json(meta->model_name));
+        return res;
+    };
+
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {

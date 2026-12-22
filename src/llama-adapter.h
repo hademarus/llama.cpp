@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-glp.h"
 
 #include "ggml-cpp.h"
 
@@ -26,6 +27,8 @@ struct llama_adapter_cvec {
             int32_t n_embd,
             int32_t il_start,
             int32_t il_end);
+
+    llama_glp_runtime_state glp;
 
 private:
     bool init(const llama_model & model);

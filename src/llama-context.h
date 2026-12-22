@@ -154,6 +154,15 @@ struct llama_context {
                 int32_t   il_start,
                 int32_t   il_end);
 
+    void set_glp_vector(
+            const std::shared_ptr<const llama_glp_vector> & vec,
+            int32_t steer_from_pos,
+            int32_t gate_eval_pos,
+            float   gate_scale,
+            bool    gate_latched);
+
+    bool get_glp_gate_result(float & out_scale) const;
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
@@ -364,6 +373,9 @@ private:
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
+
+    bool               last_glp_gate_evaluated = false;
+    float              last_glp_gate_scale     = 1.0f;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 

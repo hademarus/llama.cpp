@@ -3073,6 +3073,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--glp-vector"}, "NAME=PATH",
+        "register a named GLP or additive control vector file for per-request selection in llama-server (repeatable)",
+        [](common_params & params, const std::string & value) {
+            const size_t eq = value.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= value.size()) {
+                throw std::invalid_argument("--glp-vector format must be NAME=PATH");
+            }
+            const std::string name = string_strip(value.substr(0, eq));
+            const std::string path = string_strip(value.substr(eq + 1));
+            if (name.empty() || path.empty()) {
+                throw std::invalid_argument("--glp-vector format must be NAME=PATH");
+            }
+            params.glp_vectors.emplace_back(name, path);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--control-vector-dir"}, "DIR",
+        "directory of .glp/.gglp/.gguf control vector files to register by filename stem in llama-server",
+        [](common_params & params, const std::string & value) {
+            params.control_vector_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--default-control-vector"}, "NAME",
+        "default registered control vector preset applied to OpenAI completion endpoints when omitted",
+        [](common_params & params, const std::string & value) {
+            params.default_control_vector = string_strip(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

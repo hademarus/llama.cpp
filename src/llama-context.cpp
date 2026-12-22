@@ -2112,11 +2112,35 @@ bool llama_context::set_adapter_cvec(
                 int32_t   il_end) {
     LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
 
+    cvec->glp.vec.reset();
+    cvec->glp.version++;
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
 
     sched_need_reserve = true;
 
     return res;
+}
+
+void llama_context::set_glp_vector(
+        const std::shared_ptr<const llama_glp_vector> & vec,
+        int32_t steer_from_pos,
+        int32_t gate_eval_pos,
+        float   gate_scale,
+        bool    gate_latched) {
+    cvec->glp.vec            = vec;
+    cvec->glp.steer_from_pos = steer_from_pos;
+    cvec->glp.gate_eval_pos  = gate_eval_pos;
+    cvec->glp.gate_scale     = gate_scale;
+    cvec->glp.gate_latched   = gate_latched;
+    cvec->glp.version++;
+    last_glp_gate_evaluated  = false;
+    last_glp_gate_scale      = gate_scale;
+}
+
+bool llama_context::get_glp_gate_result(float & out_scale) const {
+    if (!last_glp_gate_evaluated) return false;
+    out_scale = last_glp_gate_scale;
+    return true;
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -2194,6 +2218,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    // Read back GLP v6 prompt-latched gate scalar if evaluated in this ubatch
+    if (res->t_glp_gate != nullptr) {
+        // graph_compute runs asynchronously; synchronize before reading device outputs back to host
+        ggml_backend_sched_synchronize(sched.get());
+        float g_val = 0.0f;
+        ggml_backend_tensor_get(res->t_glp_gate, &g_val, 0, sizeof(float));
+        last_glp_gate_scale     = g_val;
+        last_glp_gate_evaluated = true;
+        cvec->glp.gate_scale    = g_val;
+        cvec->glp.gate_latched  = true;
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -3286,6 +3322,9 @@ uint32_t llama_context::graph_max_nodes() const {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
     }
 
+    // reserve headroom for GLP v1-v6 projective/gate/mod/norm-preserve & activation capture nodes
+    res += 48u * model.hparams.n_layer_all;
+
     if (cparams.training) {
         res *= 4;
     }
@@ -3447,6 +3486,7 @@ llm_graph_params llama_context::graph_params(
         /*.sched       =*/ sched.get(),
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
+        /*.cvec_state_version =*/ cvec->glp.version,
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
@@ -5333,6 +5373,163 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+struct llama_glp_vector_handle {
+    std::shared_ptr<llama_glp_vector> vec;
+};
+
+static void copy_cstr(char * dst, size_t cap, const std::string & src) {
+    if (!dst || cap == 0) return;
+    const size_t n = std::min(cap - 1, src.size());
+    std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+struct llama_glp_vector_handle * llama_glp_load_bytes(
+        const struct llama_model * model,
+                   const uint8_t * data,
+                          size_t   size,
+                            char * err_buf,
+                          size_t   err_buf_size) {
+    if (!model) {
+        copy_cstr(err_buf, err_buf_size, "null model");
+        return nullptr;
+    }
+    std::string err;
+    auto vec = llama_glp_vector::load_bytes(*model, data, size, err);
+    if (!vec) {
+        copy_cstr(err_buf, err_buf_size, err);
+        return nullptr;
+    }
+    return new llama_glp_vector_handle{ std::move(vec) };
+}
+
+struct llama_glp_vector_handle * llama_glp_load_file(
+        const struct llama_model * model,
+                      const char * path,
+                            char * err_buf,
+                          size_t   err_buf_size) {
+    if (!model || !path) {
+        copy_cstr(err_buf, err_buf_size, "null model or path");
+        return nullptr;
+    }
+    std::string err;
+    auto vec = llama_glp_vector::load_file(*model, path, err);
+    if (!vec) {
+        copy_cstr(err_buf, err_buf_size, err);
+        return nullptr;
+    }
+    return new llama_glp_vector_handle{ std::move(vec) };
+}
+
+struct llama_glp_vector_handle * llama_glp_clone_alpha(
+        const struct llama_model             * model,
+        const struct llama_glp_vector_handle * src,
+                                       float   alpha_override,
+                                        char * err_buf,
+                                      size_t   err_buf_size) {
+    if (!model || !src || !src->vec) {
+        copy_cstr(err_buf, err_buf_size, "null model or source handle");
+        return nullptr;
+    }
+    std::string err;
+    auto vec = src->vec->clone_with_alpha(*model, alpha_override, err);
+    if (!vec) {
+        copy_cstr(err_buf, err_buf_size, err);
+        return nullptr;
+    }
+    return new llama_glp_vector_handle{ std::move(vec) };
+}
+
+void llama_glp_free(struct llama_glp_vector_handle * handle) {
+    delete handle;
+}
+
+bool llama_glp_get_info(
+        const struct llama_glp_vector_handle * handle,
+                       struct llama_glp_info * out_info) {
+    if (!handle || !handle->vec || !out_info) return false;
+    const auto & v = *handle->vec;
+    std::memset(out_info, 0, sizeof(*out_info));
+    out_info->layout            = static_cast<int32_t>(v.layout);
+    out_info->mode              = static_cast<int32_t>(v.mode);
+    out_info->spec_version      = v.spec_version;
+    out_info->rank              = v.rank;
+    out_info->width             = v.width;
+    out_info->alpha_default     = v.alpha_default;
+    out_info->clamp             = static_cast<int32_t>(v.clamp);
+    out_info->clamp_tau         = v.clamp_tau;
+    out_info->stream_convention = static_cast<int32_t>(v.stream_convention);
+    out_info->apply_scope       = static_cast<int32_t>(v.apply_scope);
+    out_info->preserve_norm     = v.preserve_norm;
+    out_info->oblique           = v.oblique;
+    out_info->is_noop           = v.is_noop;
+    out_info->has_gate          = v.has_gate;
+    out_info->gate_layer        = v.gate_layer;
+    out_info->n_layers          = static_cast<uint32_t>(v.layers.size());
+    out_info->n_warnings        = static_cast<uint32_t>(v.warnings.size());
+    copy_cstr(out_info->hook_point,         sizeof(out_info->hook_point),         v.hook_point);
+    copy_cstr(out_info->content_sha256,     sizeof(out_info->content_sha256),     v.content_sha256);
+    copy_cstr(out_info->runtime_digest,     sizeof(out_info->runtime_digest),     v.runtime_digest);
+    copy_cstr(out_info->env_quant_sha256,   sizeof(out_info->env_quant_sha256),   v.env_quant_sha256);
+    copy_cstr(out_info->env_kv_cache_quant, sizeof(out_info->env_kv_cache_quant), v.env_kv_cache_quant);
+    return true;
+}
+
+uint32_t llama_glp_get_layers(
+        const struct llama_glp_vector_handle * handle,
+                                     int32_t * out_layers,
+                                    uint32_t   max_layers) {
+    if (!handle || !handle->vec) return 0;
+    const auto & ls = handle->vec->layers;
+    const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(ls.size()), max_layers);
+    for (uint32_t i = 0; i < n; ++i) out_layers[i] = ls[i].layer_id;
+    return static_cast<uint32_t>(ls.size());
+}
+
+const char * llama_glp_get_warning(
+        const struct llama_glp_vector_handle * handle,
+                                    uint32_t   idx) {
+    if (!handle || !handle->vec || idx >= handle->vec->warnings.size()) return nullptr;
+    return handle->vec->warnings[idx].c_str();
+}
+
+float llama_glp_eval_gate_cpu(
+        const struct llama_glp_vector_handle * handle,
+                                 const float * h_row) {
+    if (!handle || !handle->vec || !h_row) return 1.0f;
+    return handle->vec->eval_gate_cpu(h_row);
+}
+
+void llama_glp_apply_cpu(
+        const struct llama_glp_vector_handle * handle,
+                                       float * h,
+                                      size_t   n_tokens,
+                                     int32_t   layer_id,
+                                       float   gate_scale) {
+    if (!handle || !handle->vec || !h) return;
+    handle->vec->apply_cpu(h, n_tokens, layer_id, gate_scale);
+}
+
+void llama_set_glp_vector(
+        struct llama_context                 * ctx,
+        const struct llama_glp_vector_handle * handle,
+                                     int32_t   steer_from_pos,
+                                     int32_t   gate_eval_pos,
+                                       float   gate_scale,
+                                        bool   gate_latched) {
+    if (!ctx) return;
+    ctx->set_glp_vector(
+            handle ? handle->vec : nullptr,
+            steer_from_pos, gate_eval_pos, gate_scale, gate_latched);
+}
+
+bool llama_get_glp_gate_result(
+        const struct llama_context * ctx,
+                             float * out_scale) {
+    if (!ctx || !out_scale) return false;
+    return ctx->get_glp_gate_result(*out_scale);
 }
 
 //

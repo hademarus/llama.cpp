@@ -1092,6 +1092,7 @@ public:
 
     struct glp_capture_entry {
         int32_t              layer_id = 0;
+        int32_t              site     = 0;
         ggml_tensor        * tensor   = nullptr;
         std::vector<int32_t> positions;
     };

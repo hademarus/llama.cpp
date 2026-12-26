@@ -1854,7 +1854,7 @@ ggml_tensor * llm_graph_context::build_cvec(
         }
     }
     if (capture_plan && capture_plan->active) {
-        llama_glp_build_capture(ctx0, res, ubatch, cur, il, *capture_plan, t_glp_cap_rows);
+        llama_glp_build_capture(ctx0, res, ubatch, cur, il, *capture_plan, t_glp_cap_rows, LLAMA_GLP_SITE_RESIDUAL);
     }
     return cur;
 }
@@ -1863,8 +1863,12 @@ ggml_tensor * llm_graph_context::build_cvec_site(
          ggml_tensor * cur,
                  int   il,
              int32_t   site) const {
+    const auto hs = static_cast<llama_glp_hook_site>(site);
     if (cvec && cvec->glp.active()) {
-        cur = llama_glp_build_layer(ctx0, res, ubatch, cur, il, cvec->glp, t_glp_gate_cur, t_glp_pos_mask, static_cast<llama_glp_hook_site>(site));
+        cur = llama_glp_build_layer(ctx0, res, ubatch, cur, il, cvec->glp, t_glp_gate_cur, t_glp_pos_mask, hs);
+    }
+    if (capture_plan && capture_plan->active) {
+        llama_glp_build_capture(ctx0, res, ubatch, cur, il, *capture_plan, t_glp_cap_rows, hs);
     }
     return cur;
 }
@@ -2506,6 +2510,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;
+    }
+    if (capture_plan && capture_plan->active && logits != nullptr) {
+        llama_glp_build_capture(ctx0, res, ubatch, logits, il, *capture_plan, t_glp_cap_rows, LLAMA_GLP_SITE_ROUTER_LOGITS);
     }
 
     if (gate_inp_b) {

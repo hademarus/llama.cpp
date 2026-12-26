@@ -3973,7 +3973,7 @@ private:
 
                     if (is_last) {
                         int32_t cap_pos = cur_pos;
-                        llama_set_capture_plan(ctx_tgt, req.layers.data(), req.layers.size(), &cap_pos, 1);
+                        llama_set_capture_plan_sites(ctx_tgt, req.layers.data(), req.layers.size(), &cap_pos, 1, req.site_mask);
                     } else {
                         llama_clear_capture_plan(ctx_tgt);
                     }
@@ -3994,16 +3994,27 @@ private:
                     cur_pos++;
 
                     if (is_last) {
-                        for (int32_t L : req.layers) {
-                            server_glp_st_tensor t;
-                            t.name  = string_format("p%zu.layer.%d.residual_stream_post_layer", pi, L);
-                            t.shape = is_per_stream ? std::vector<int64_t>{1, n_embd} : std::vector<int64_t>{n_embd};
-                            t.data.resize((size_t) n_embd);
-                            if (!llama_get_captured_activation(ctx_tgt, L, cur_pos - 1, t.data.data(), (size_t) n_embd)) {
-                                send_error(task, string_format("capture missing activation for layer %d", L), ERROR_TYPE_SERVER);
-                                return;
+                        for (size_t si = 0; si < req.sites.size(); ++si) {
+                            const int32_t sid = req.site_ids[si];
+                            const std::string & sname = req.sites[si];
+                            const bool site_per_stream = is_per_stream && (sid == 0);
+                            for (int32_t L : req.layers) {
+                                size_t row_w = 0;
+                                if (!llama_get_captured_activation_site(ctx_tgt, sid, L, cur_pos - 1, nullptr, 0, &row_w) || row_w == 0) {
+                                    send_error(task, string_format("capture missing activation for site '%s' layer %d", sname.c_str(), L), ERROR_TYPE_SERVER);
+                                    return;
+                                }
+                                server_glp_st_tensor t;
+                                t.name  = string_format("p%zu.layer.%d.%s", pi, L, sname.c_str());
+                                t.shape = site_per_stream ? std::vector<int64_t>{1, (int64_t) row_w} : std::vector<int64_t>{(int64_t) row_w};
+                                t.data.resize(row_w);
+                                size_t got = 0;
+                                if (!llama_get_captured_activation_site(ctx_tgt, sid, L, cur_pos - 1, t.data.data(), row_w, &got) || got != row_w) {
+                                    send_error(task, string_format("capture readback failed for site '%s' layer %d", sname.c_str(), L), ERROR_TYPE_SERVER);
+                                    return;
+                                }
+                                tensors.push_back(std::move(t));
                             }
-                            tensors.push_back(std::move(t));
                         }
                         captured_done = true;
                         break;
@@ -4072,10 +4083,12 @@ private:
             std::sort(unique_pos.begin(), unique_pos.end());
             unique_pos.erase(std::unique(unique_pos.begin(), unique_pos.end()), unique_pos.end());
 
-            // Map: layer_id -> pos -> float[n_embd]
-            std::unordered_map<int32_t, std::unordered_map<int32_t, std::vector<float>>> captured;
-            for (int32_t L : req.layers) {
-                captured[L].reserve(unique_pos.size());
+            // Map: site_id -> layer_id -> pos -> float[row_w]
+            std::unordered_map<int32_t, std::unordered_map<int32_t, std::unordered_map<int32_t, std::vector<float>>>> captured;
+            for (int32_t sid : req.site_ids) {
+                for (int32_t L : req.layers) {
+                    captured[sid][L].reserve(unique_pos.size());
+                }
             }
 
             sync_glp();
@@ -4098,7 +4111,7 @@ private:
                 GGML_ASSERT(chunk > 0);
 
                 if (!chunk_cap.empty()) {
-                    llama_set_capture_plan(ctx_tgt, req.layers.data(), req.layers.size(), chunk_cap.data(), chunk_cap.size());
+                    llama_set_capture_plan_sites(ctx_tgt, req.layers.data(), req.layers.size(), chunk_cap.data(), chunk_cap.size(), req.site_mask);
                 } else {
                     llama_clear_capture_plan(ctx_tgt);
                 }
@@ -4130,15 +4143,25 @@ private:
                 maybe_latch_gate();
 
                 if (!chunk_cap.empty()) {
-                    for (int32_t L : req.layers) {
-                        auto & lmap = captured[L];
-                        for (int32_t p_cap : chunk_cap) {
-                            std::vector<float> row((size_t) n_embd);
-                            if (!llama_get_captured_activation(ctx_tgt, L, p_cap, row.data(), (size_t) n_embd)) {
-                                send_error(task, string_format("capture readback missing at layer %d pos %d", L, p_cap), ERROR_TYPE_SERVER);
-                                return;
+                    for (size_t si = 0; si < req.sites.size(); ++si) {
+                        const int32_t sid = req.site_ids[si];
+                        const std::string & sname = req.sites[si];
+                        for (int32_t L : req.layers) {
+                            auto & lmap = captured[sid][L];
+                            for (int32_t p_cap : chunk_cap) {
+                                size_t row_w = 0;
+                                if (!llama_get_captured_activation_site(ctx_tgt, sid, L, p_cap, nullptr, 0, &row_w) || row_w == 0) {
+                                    send_error(task, string_format("capture readback missing at site '%s' layer %d pos %d", sname.c_str(), L, p_cap), ERROR_TYPE_SERVER);
+                                    return;
+                                }
+                                std::vector<float> row(row_w);
+                                size_t got = 0;
+                                if (!llama_get_captured_activation_site(ctx_tgt, sid, L, p_cap, row.data(), row_w, &got) || got != row_w) {
+                                    send_error(task, string_format("capture readback size mismatch at site '%s' layer %d pos %d", sname.c_str(), L, p_cap), ERROR_TYPE_SERVER);
+                                    return;
+                                }
+                                lmap[p_cap] = std::move(row);
                             }
-                            lmap[p_cap] = std::move(row);
                         }
                     }
                 }
@@ -4148,22 +4171,28 @@ private:
             }
 
             // Assemble tensors in exact requested target_positions order
-            for (int32_t L : req.layers) {
-                server_glp_st_tensor t;
-                t.name = string_format("p%zu.layer.%d.residual_stream_post_layer", pi, L);
-                if (single_pos) {
-                    t.shape = is_per_stream ? std::vector<int64_t>{1, n_embd} : std::vector<int64_t>{n_embd};
-                    t.data  = captured[L].at(target_positions[0]);
-                } else {
-                    const int64_t K = (int64_t) target_positions.size();
-                    t.shape = is_per_stream ? std::vector<int64_t>{K, 1, n_embd} : std::vector<int64_t>{K, n_embd};
-                    t.data.resize((size_t) K * (size_t) n_embd);
-                    for (size_t r = 0; r < target_positions.size(); ++r) {
-                        const auto & row = captured[L].at(target_positions[r]);
-                        std::memcpy(t.data.data() + r * (size_t) n_embd, row.data(), (size_t) n_embd * sizeof(float));
+            for (size_t si = 0; si < req.sites.size(); ++si) {
+                const int32_t sid = req.site_ids[si];
+                const std::string & sname = req.sites[si];
+                const bool site_per_stream = is_per_stream && (sid == 0);
+                for (int32_t L : req.layers) {
+                    server_glp_st_tensor t;
+                    t.name = string_format("p%zu.layer.%d.%s", pi, L, sname.c_str());
+                    const size_t row_w = captured[sid][L].at(target_positions[0]).size();
+                    if (single_pos) {
+                        t.shape = site_per_stream ? std::vector<int64_t>{1, (int64_t) row_w} : std::vector<int64_t>{(int64_t) row_w};
+                        t.data  = captured[sid][L].at(target_positions[0]);
+                    } else {
+                        const int64_t K = (int64_t) target_positions.size();
+                        t.shape = site_per_stream ? std::vector<int64_t>{K, 1, (int64_t) row_w} : std::vector<int64_t>{K, (int64_t) row_w};
+                        t.data.resize((size_t) K * row_w);
+                        for (size_t r = 0; r < target_positions.size(); ++r) {
+                            const auto & row = captured[sid][L].at(target_positions[r]);
+                            std::memcpy(t.data.data() + r * row_w, row.data(), row_w * sizeof(float));
+                        }
                     }
+                    tensors.push_back(std::move(t));
                 }
-                tensors.push_back(std::move(t));
             }
         }
 
@@ -7951,7 +7980,7 @@ void server_routes::init_routes() {
             {"num_streams",            1},
             {"kv_cache_quant",         ctx_server.diag_kv_cache_quant},
             {"context_length",         meta->slot_n_ctx},
-            {"supported_sites",        json::array({"residual_stream_post_layer"})},
+            {"supported_sites",        json::array({"residual_stream_post_layer", "attn_out_pre_residual", "ffn_out_pre_residual", "router_logits"})},
             {"supported_stream_modes", json::array({"single", "mean", "per_stream", "concat"})},
             {"chat_template_sha256",   ctx_server.diag_chat_template_sha256},
             {"chat_template",          ctx_server.diag_chat_template},
@@ -8055,13 +8084,39 @@ void server_routes::init_routes() {
             return res;
         }
 
+        std::vector<std::string> req_sites;
+        std::vector<int32_t>     req_site_ids;
+        uint32_t                 req_site_mask = 0u;
         if (body.contains("sites") && body.at("sites").is_array()) {
+            if (body.at("sites").empty()) {
+                res->error(format_error_response("'sites' array must not be empty", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
             for (const auto & s : body.at("sites")) {
-                if (!s.is_string() || s.get<std::string>() != "residual_stream_post_layer") {
-                    res->error(format_error_response("only site 'residual_stream_post_layer' is supported", ERROR_TYPE_INVALID_REQUEST));
+                if (!s.is_string()) {
+                    res->error(format_error_response("'sites' entries must be strings", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
+                const std::string sn = s.get<std::string>();
+                int32_t sid = -1;
+                if (sn == "residual_stream_post_layer") sid = 0;
+                else if (sn == "attn_out_pre_residual") sid = 1;
+                else if (sn == "ffn_out_pre_residual")  sid = 2;
+                else if (sn == "router_logits")         sid = 3;
+                else {
+                    res->error(format_error_response("unsupported site '" + sn + "'", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                if ((req_site_mask & (1u << (uint32_t) sid)) == 0u) {
+                    req_site_mask |= (1u << (uint32_t) sid);
+                    req_sites.push_back(sn);
+                    req_site_ids.push_back(sid);
+                }
             }
+        } else {
+            req_sites.push_back("residual_stream_post_layer");
+            req_site_ids.push_back(0);
+            req_site_mask = 1u;
         }
 
         const int32_t n_layer = llama_model_n_layer(ctx_server.model_tgt);
@@ -8104,6 +8159,9 @@ void server_routes::init_routes() {
         server_task task(SERVER_TASK_TYPE_DIAG_CAPTURE);
         task.id = res->rd.get_new_id();
         task.diag_capture.layers           = std::move(layers);
+        task.diag_capture.sites            = std::move(req_sites);
+        task.diag_capture.site_ids         = std::move(req_site_ids);
+        task.diag_capture.site_mask        = req_site_mask;
         task.diag_capture.stream_mode      = stream_mode;
         task.diag_capture.max_think_tokens = json_value(body, "max_think_tokens", 1400);
         task.diag_capture.cvec             = std::move(cvec);

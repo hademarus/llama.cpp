@@ -875,13 +875,23 @@ extern "C" {
             const struct llama_context * ctx,
                                  float * out_scale);
 
-    // Configure post-apply FP32 residual activation capture for the next decode(s).
+    // Configure post-apply FP32 activation capture for the next decode(s).
     LLAMA_API void llama_set_capture_plan(
             struct llama_context * ctx,
                    const int32_t * layers,
                           size_t   n_layers,
                    const int32_t * positions,
                           size_t   n_positions);
+
+    // Multi-site capture plan: site_mask is a bitmask of (1 << site), where
+    // 0=residual_stream_post_layer, 1=attn_out_pre_residual, 2=ffn_out_pre_residual, 3=router_logits.
+    LLAMA_API void llama_set_capture_plan_sites(
+            struct llama_context * ctx,
+                   const int32_t * layers,
+                          size_t   n_layers,
+                   const int32_t * positions,
+                          size_t   n_positions,
+                        uint32_t   site_mask);
 
     LLAMA_API void llama_clear_capture_plan(struct llama_context * ctx);
 
@@ -892,6 +902,16 @@ extern "C" {
                                int32_t   global_pos,
                                  float * dst,
                                 size_t   n_floats);
+
+    // Copy captured FP32 activation for (site, layer_id, global_pos); writes element count to *out_floats.
+    LLAMA_API bool llama_get_captured_activation_site(
+            const struct llama_context * ctx,
+                               int32_t   site,
+                               int32_t   layer_id,
+                               int32_t   global_pos,
+                                 float * dst,
+                                size_t   max_floats,
+                                size_t * out_floats);
 
     //
     // Memory

@@ -2147,8 +2147,10 @@ void llama_context::set_capture_plan(
         const int32_t * layers,
         size_t          n_layers,
         const int32_t * positions,
-        size_t          n_positions) {
+        size_t          n_positions,
+        uint32_t        site_mask) {
     capture_results.clear();
+    capture_plan.site_mask = (site_mask == 0u) ? 1u : site_mask;
     capture_plan.layers.assign(layers, layers + n_layers);
     std::sort(capture_plan.layers.begin(), capture_plan.layers.end());
     capture_plan.layers.erase(std::unique(capture_plan.layers.begin(), capture_plan.layers.end()), capture_plan.layers.end());
@@ -2162,7 +2164,8 @@ void llama_context::set_capture_plan(
 }
 
 void llama_context::clear_capture_plan() {
-    capture_plan.active = false;
+    capture_plan.active    = false;
+    capture_plan.site_mask = 1u;
     capture_plan.layers.clear();
     capture_plan.global_positions.clear();
     capture_plan.version++;
@@ -2174,11 +2177,30 @@ bool llama_context::get_captured_activation(
         int32_t global_pos,
         float * dst,
         size_t  n_floats) const {
-    auto it = capture_results.find({ layer_id, global_pos });
-    if (it == capture_results.end() || it->second.size() != n_floats) {
+    size_t got = 0;
+    return get_captured_activation_site(0, layer_id, global_pos, dst, n_floats, &got) && got == n_floats;
+}
+
+bool llama_context::get_captured_activation_site(
+        int32_t  site,
+        int32_t  layer_id,
+        int32_t  global_pos,
+        float  * dst,
+        size_t   max_floats,
+        size_t * out_floats) const {
+    auto it = capture_results.find({ site, layer_id, global_pos });
+    if (it == capture_results.end()) {
         return false;
     }
-    std::memcpy(dst, it->second.data(), n_floats * sizeof(float));
+    if (out_floats) {
+        *out_floats = it->second.size();
+    }
+    if (dst) {
+        if (it->second.size() > max_floats) {
+            return false;
+        }
+        std::memcpy(dst, it->second.data(), it->second.size() * sizeof(float));
+    }
     return true;
 }
 
@@ -2274,17 +2296,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         cvec->glp.gate_latched  = true;
     }
 
-    // Read back captured post-apply FP32 residual activations if capture plan is active
+    // Read back captured post-apply FP32 activations if capture plan is active
     if (!res->t_glp_captures.empty()) {
-        const size_t H = static_cast<size_t>(model.hparams.n_embd);
         for (const auto & cap : res->t_glp_captures) {
             if (!cap.tensor || cap.positions.empty()) continue;
+            const size_t D     = static_cast<size_t>(cap.tensor->ne[0]);
             const size_t n_pos = cap.positions.size();
-            std::vector<float> tmp(H * n_pos);
+            std::vector<float> tmp(D * n_pos);
             ggml_backend_tensor_get(cap.tensor, tmp.data(), 0, tmp.size() * sizeof(float));
             for (size_t i = 0; i < n_pos; ++i) {
-                std::vector<float> row(tmp.begin() + i * H, tmp.begin() + (i + 1) * H);
-                capture_results[{ cap.layer_id, cap.positions[i] }] = std::move(row);
+                std::vector<float> row(tmp.begin() + i * D, tmp.begin() + (i + 1) * D);
+                capture_results[{ cap.site, cap.layer_id, cap.positions[i] }] = std::move(row);
             }
         }
     }
@@ -5598,7 +5620,18 @@ void llama_set_capture_plan(
                const int32_t * positions,
                       size_t   n_positions) {
     if (!ctx) return;
-    ctx->set_capture_plan(layers, n_layers, positions, n_positions);
+    ctx->set_capture_plan(layers, n_layers, positions, n_positions, 1u);
+}
+
+void llama_set_capture_plan_sites(
+        struct llama_context * ctx,
+               const int32_t * layers,
+                      size_t   n_layers,
+               const int32_t * positions,
+                      size_t   n_positions,
+                    uint32_t   site_mask) {
+    if (!ctx) return;
+    ctx->set_capture_plan(layers, n_layers, positions, n_positions, site_mask);
 }
 
 void llama_clear_capture_plan(struct llama_context * ctx) {
@@ -5614,6 +5647,18 @@ bool llama_get_captured_activation(
                             size_t   n_floats) {
     if (!ctx || !dst) return false;
     return ctx->get_captured_activation(layer_id, global_pos, dst, n_floats);
+}
+
+bool llama_get_captured_activation_site(
+        const struct llama_context * ctx,
+                           int32_t   site,
+                           int32_t   layer_id,
+                           int32_t   global_pos,
+                             float * dst,
+                            size_t   max_floats,
+                            size_t * out_floats) {
+    if (!ctx) return false;
+    return ctx->get_captured_activation_site(site, layer_id, global_pos, dst, max_floats, out_floats);
 }
 
 //

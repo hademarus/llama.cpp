@@ -177,7 +177,7 @@ ggml_tensor * llama_glp_build_layer(
         ggml_tensor                  *& t_pos_mask_io,
         llama_glp_hook_site             site = LLAMA_GLP_SITE_RESIDUAL);
 
-// Attach post-apply residual activation capture at layer `il` if `plan` selects it.
+// Attach post-apply activation capture at layer `il` and `site` if `plan` selects it.
 void llama_glp_build_capture(
         ggml_context             * ctx0,
         llm_graph_result         * res,
@@ -185,7 +185,8 @@ void llama_glp_build_capture(
         ggml_tensor              * cur,
         int32_t                    il,
         const llama_capture_plan & plan,
-        ggml_tensor             *& t_cap_rows_io);
+        ggml_tensor             *& t_cap_rows_io,
+        llama_glp_hook_site        site = LLAMA_GLP_SITE_RESIDUAL);
 
 // Utility: SHA-256 hex digest (lowercase 64 chars)
 std::string llama_glp_sha256_hex(const uint8_t * data, size_t len);

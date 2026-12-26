@@ -267,6 +267,9 @@ struct server_task {
     struct diag_capture_req {
         std::vector<std::vector<llama_token>> prompt_tokens;
         std::vector<int32_t>                  layers;
+        std::vector<std::string>              sites = { "residual_stream_post_layer" };
+        std::vector<int32_t>                  site_ids = { 0 };
+        uint32_t                              site_mask = 1u;
         std::string                           position_str = "last_prompt_token";
         bool                                  position_is_int = false;
         int32_t                               position_int = -1;

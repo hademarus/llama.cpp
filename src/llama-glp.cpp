@@ -625,6 +625,12 @@ bool llama_capture_plan::wants_layer(int32_t il) const {
     return std::binary_search(layers.begin(), layers.end(), il);
 }
 
+bool llama_capture_plan::wants_site_layer(llama_glp_hook_site site, int32_t il) const {
+    const uint32_t bit = 1u << static_cast<uint32_t>(site);
+    if ((site_mask & bit) == 0u) return false;
+    return wants_layer(il);
+}
+
 void llama_glp_vector::recompute_runtime_digest() {
     Sha256 h;
     h.update_str("cvec-runtime-v1");
@@ -2001,8 +2007,9 @@ void llama_glp_build_capture(
         ggml_tensor              * cur,
         int32_t                    il,
         const llama_capture_plan & plan,
-        ggml_tensor             *& t_cap_rows_io) {
-    if (!res || !cur || !ubatch.pos || !plan.wants_layer(il)) {
+        ggml_tensor             *& t_cap_rows_io,
+        llama_glp_hook_site        site) {
+    if (!res || !cur || !ubatch.pos || !plan.wants_site_layer(site, il)) {
         return;
     }
     const int64_t T = cur->ne[1];
@@ -2039,7 +2046,7 @@ void llama_glp_build_capture(
     }
 
     ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
-    ggml_tensor * cap   = ggml_get_rows(ctx0, cur_c, tr); // [H, n_cap] F32
-    ggml_format_name(cap, "glp.cap.%d", il);
-    res->t_glp_captures.push_back({ il, cap, std::move(matched_pos) });
+    ggml_tensor * cap   = ggml_get_rows(ctx0, cur_c, tr); // [D, n_cap] F32
+    ggml_format_name(cap, "glp.cap.s%d.%d", static_cast<int32_t>(site), il);
+    res->t_glp_captures.push_back({ il, static_cast<int32_t>(site), cap, std::move(matched_pos) });
 }

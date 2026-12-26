@@ -1248,6 +1248,11 @@ struct llm_graph_context {
              ggml_tensor * cur,
                      int   il) const;
 
+    ggml_tensor * build_cvec_site(
+             ggml_tensor * cur,
+                     int   il,
+                 int32_t   site) const;
+
     // apply the activation-side transform of a Hadamard-folded weight, if any
     ggml_tensor * build_hadamard_input(
               ggml_tensor * w,

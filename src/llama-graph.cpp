@@ -1848,13 +1848,23 @@ ggml_tensor * llm_graph_context::build_cvec(
                  int   il) const {
     if (cvec) {
         if (cvec->glp.active()) {
-            cur = llama_glp_build_layer(ctx0, res, ubatch, cur, il, cvec->glp, t_glp_gate_cur, t_glp_pos_mask);
+            cur = llama_glp_build_layer(ctx0, res, ubatch, cur, il, cvec->glp, t_glp_gate_cur, t_glp_pos_mask, LLAMA_GLP_SITE_RESIDUAL);
         } else {
             cur = cvec->apply_to(ctx0, cur, il);
         }
     }
     if (capture_plan && capture_plan->active) {
         llama_glp_build_capture(ctx0, res, ubatch, cur, il, *capture_plan, t_glp_cap_rows);
+    }
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_cvec_site(
+         ggml_tensor * cur,
+                 int   il,
+             int32_t   site) const {
+    if (cvec && cvec->glp.active()) {
+        cur = llama_glp_build_layer(ctx0, res, ubatch, cur, il, cvec->glp, t_glp_gate_cur, t_glp_pos_mask, static_cast<llama_glp_hook_site>(site));
     }
     return cur;
 }
@@ -2411,6 +2421,10 @@ ggml_tensor * llm_graph_context::build_ffn(
         cur = ggml_add(ctx0, cur, down_b);
     }
 
+    if (down) {
+        cur = build_cvec_site(cur, il, LLAMA_GLP_SITE_FFN_OUT);
+    }
+
     return cur;
 }
 
@@ -2874,6 +2888,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     cb(moe_out, "ffn_moe_out", il);
+
+    moe_out = build_cvec_site(moe_out, il, LLAMA_GLP_SITE_FFN_OUT);
 
     return moe_out;
 }
@@ -3562,6 +3578,10 @@ ggml_tensor * llm_graph_context::build_attn(
         cur = ggml_add(ctx0, cur, wo_b);
     }
 
+    if (wo) {
+        cur = build_cvec_site(cur, il, LLAMA_GLP_SITE_ATTN_OUT);
+    }
+
     return cur;
 }
 
@@ -3692,6 +3712,10 @@ ggml_tensor * llm_graph_context::build_attn(
         cur = ggml_add(ctx0, cur, wo_b);
     }
 
+    if (wo) {
+        cur = build_cvec_site(cur, il, LLAMA_GLP_SITE_ATTN_OUT);
+    }
+
     return cur;
 }
 
@@ -3767,6 +3791,10 @@ ggml_tensor * llm_graph_context::build_attn(
 
     if (wo_b) {
         cur = ggml_add(ctx0, cur, wo_b);
+    }
+
+    if (wo) {
+        cur = build_cvec_site(cur, il, LLAMA_GLP_SITE_ATTN_OUT);
     }
 
     return cur;
@@ -3882,6 +3910,10 @@ ggml_tensor * llm_graph_context::build_attn(
         cur = ggml_add(ctx0, cur, wo_b);
     }
 
+    if (wo) {
+        cur = build_cvec_site(cur, il, LLAMA_GLP_SITE_ATTN_OUT);
+    }
+
     return cur;
 }
 
@@ -3987,6 +4019,10 @@ static ggml_tensor * build_attn_iswa_impl(
         cur = ggml_add(ctx0, cur, wo_b);
     }
 
+    if (wo) {
+        cur = gctx.build_cvec_site(cur, il, LLAMA_GLP_SITE_ATTN_OUT);
+    }
+
     return cur;
 }
 
@@ -4074,6 +4110,10 @@ ggml_tensor * llm_graph_context::build_attn(
         cur = ggml_add(ctx0, cur, wo_b);
     }
 
+    if (wo) {
+        cur = build_cvec_site(cur, il, LLAMA_GLP_SITE_ATTN_OUT);
+    }
+
     return cur;
 }
 
@@ -4129,6 +4169,10 @@ ggml_tensor * llm_graph_context::build_attn(
 
     if (wo_b) {
         cur = ggml_add(ctx0, cur, wo_b);
+    }
+
+    if (wo) {
+        cur = build_cvec_site(cur, il, LLAMA_GLP_SITE_ATTN_OUT);
     }
 
     return cur;

@@ -40,6 +40,13 @@ enum llama_glp_apply_scope : int32_t {
     LLAMA_GLP_SCOPE_DECODE_ONLY = 1,
 };
 
+enum llama_glp_hook_site : int32_t {
+    LLAMA_GLP_SITE_RESIDUAL      = 0,
+    LLAMA_GLP_SITE_ATTN_OUT      = 1,
+    LLAMA_GLP_SITE_FFN_OUT       = 2,
+    LLAMA_GLP_SITE_ROUTER_LOGITS = 3,
+};
+
 struct llama_glp_layer {
     int32_t layer_id = 0;
 
@@ -69,6 +76,7 @@ struct llama_glp_vector {
     uint32_t              rank              = 1;
     uint32_t              width             = 0;
     std::string           hook_point        = "residual_stream_post_layer";
+    llama_glp_hook_site   hook_site         = LLAMA_GLP_SITE_RESIDUAL;
     float                 alpha_default     = 1.0f;
     llama_glp_clamp       clamp             = LLAMA_GLP_CLAMP_NONE;
     float                 clamp_tau         = 0.0f;
@@ -146,16 +154,18 @@ struct llama_glp_runtime_state {
 };
 
 struct llama_capture_plan {
-    bool                 active  = false;
-    std::vector<int32_t> layers;           // sorted unique layer ids
-    std::vector<int32_t> global_positions; // sorted unique global token positions
-    uint64_t             version = 0;
+    bool                 active    = false;
+    uint32_t             site_mask = 1u;     // bitmask of (1u << llama_glp_hook_site)
+    std::vector<int32_t> layers;             // sorted unique layer ids
+    std::vector<int32_t> global_positions;   // sorted unique global token positions
+    uint64_t             version   = 0;
 
     bool wants_layer(int32_t il) const;
+    bool wants_site_layer(llama_glp_hook_site site, int32_t il) const;
 };
 
-// Apply GLP v1..v6 operator (including gate-before-steer at gate_layer) inside llm_graph_context::build_cvec.
-// Updates `t_gate_io` when gate_layer evaluates the prompt-latched gate in-graph.
+// Apply GLP v1..v6 operator (including gate-before-steer at gate_layer) at the requested hook site.
+// Updates `t_gate_io` when gate_layer evaluates the prompt-latched gate in-graph on residual_stream_post_layer.
 ggml_tensor * llama_glp_build_layer(
         ggml_context                  * ctx0,
         llm_graph_result              * res,
@@ -164,7 +174,8 @@ ggml_tensor * llama_glp_build_layer(
         int32_t                         il,
         const llama_glp_runtime_state & rt,
         ggml_tensor                  *& t_gate_io,
-        ggml_tensor                  *& t_pos_mask_io);
+        ggml_tensor                  *& t_pos_mask_io,
+        llama_glp_hook_site             site = LLAMA_GLP_SITE_RESIDUAL);
 
 // Attach post-apply residual activation capture at layer `il` if `plan` selects it.
 void llama_glp_build_capture(

@@ -963,12 +963,19 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         err_out = "glp.hook_point='hc_fold_pre_engram' requires glp.spec_version >= 3";
         return nullptr;
     }
-    if (hook_point != "residual_stream_post_layer") {
-        // llama.cpp applies at residual_stream_post_layer; fail closed on unsupported fold/sublayer sites
-        err_out = "Unsupported glp.hook_point='" + hook_point + "' (this engine implements residual_stream_post_layer)";
+    llama_glp_hook_site hook_site = LLAMA_GLP_SITE_RESIDUAL;
+    if (hook_point == "residual_stream_post_layer") {
+        hook_site = LLAMA_GLP_SITE_RESIDUAL;
+    } else if (hook_point == "attn_out_pre_residual") {
+        hook_site = LLAMA_GLP_SITE_ATTN_OUT;
+    } else if (hook_point == "ffn_out_pre_residual") {
+        hook_site = LLAMA_GLP_SITE_FFN_OUT;
+    } else {
+        err_out = "Unsupported glp.hook_point='" + hook_point + "' (supported: residual_stream_post_layer, attn_out_pre_residual, ffn_out_pre_residual)";
         return nullptr;
     }
     out->hook_point = hook_point;
+    out->hook_site  = hook_site;
 
     if (const auto * da = gf.find("glp.derived_at")) {
         if (da->type == GT_STRING && !da->str.empty() && trim(da->str) != hook_point) {
@@ -1625,6 +1632,7 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::clone_with_alpha(
     out->rank              = rank;
     out->width             = width;
     out->hook_point        = hook_point;
+    out->hook_site         = hook_site;
     out->alpha_default     = alpha_override;
     out->clamp             = clamp;
     out->clamp_tau         = clamp_tau;
@@ -1789,7 +1797,8 @@ ggml_tensor * llama_glp_build_layer(
         int32_t                         il,
         const llama_glp_runtime_state & rt,
         ggml_tensor                  *& t_gate_io,
-        ggml_tensor                  *& t_pos_mask_io) {
+        ggml_tensor                  *& t_pos_mask_io,
+        llama_glp_hook_site             site) {
     if (!rt.active() || !cur) {
         return cur;
     }
@@ -1802,8 +1811,8 @@ ggml_tensor * llama_glp_build_layer(
 
     const auto row_pos = active_row_positions(ubatch, T);
 
-    // 0. GLP v6 prompt-latched gate evaluation BEFORE steering at vec.gate_layer
-    if (vec.has_gate && vec.t_gate && !rt.gate_latched && il == vec.gate_layer && rt.gate_eval_pos >= 0 && !row_pos.empty()) {
+    // 0. GLP v6 prompt-latched gate evaluation BEFORE steering at vec.gate_layer (residual_stream_post_layer only)
+    if (site == LLAMA_GLP_SITE_RESIDUAL && vec.has_gate && vec.t_gate && !rt.gate_latched && il == vec.gate_layer && rt.gate_eval_pos >= 0 && !row_pos.empty()) {
         int32_t g_idx = -1;
         for (size_t i = 0; i < row_pos.size(); ++i) {
             if (row_pos[i] == rt.gate_eval_pos) {
@@ -1844,7 +1853,10 @@ ggml_tensor * llama_glp_build_layer(
         }
     }
 
-    // Check if this layer is steered
+    // Check if this vector targets this hook site and steers this layer
+    if (vec.hook_site != site) {
+        return cur;
+    }
     const auto * op = vec.find_layer(il);
     if (!op) {
         return cur;

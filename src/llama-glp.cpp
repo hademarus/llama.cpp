@@ -1133,53 +1133,27 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         if (!parse_indexed_float_map(kv->str, rank, "glp.layer_biases", false, bias_entries, err_out)) return nullptr;
     }
 
-    // 7. v5 preserve_norm & apply_scope (Conformance Items 17 & 18)
-    bool has_native_pn = false, native_pn = false;
+    // 7. v5 preserve_norm & apply_scope (GLP-0005; native glp.* keys only)
+    out->preserve_norm = false;
     if (const auto * kv = gf.find("glp.preserve_norm")) {
         if (spec_ver < 5) { err_out = "glp.preserve_norm requires glp.spec_version >= 5"; return nullptr; }
         if (kv->type != GT_BOOL) { err_out = "glp.preserve_norm must be strict GGUF bool"; return nullptr; }
-        has_native_pn = true;
-        native_pn = kv->b;
+        out->preserve_norm = kv->b;
     }
-    bool has_legacy_pn = false, legacy_pn = false;
-    if (const auto * kv = gf.find("controlvector.preserve_norm")) {
-        if (!is_lenient_bool_kv(*kv, legacy_pn)) { err_out = "controlvector.preserve_norm must be bool"; return nullptr; }
-        has_legacy_pn = true;
-    }
-    if (has_native_pn && has_legacy_pn && native_pn != legacy_pn) {
-        err_out = "Conflicting glp.preserve_norm and controlvector.preserve_norm";
-        return nullptr;
-    }
-    out->preserve_norm = has_native_pn ? native_pn : (has_legacy_pn ? legacy_pn : false);
     if (out->preserve_norm && out->mode != LLAMA_GLP_MODE_PROJECT) {
-        err_out = "preserve_norm=true requires glp.mode='project'";
+        err_out = "glp.preserve_norm=true requires glp.mode='project'";
         return nullptr;
     }
 
-    auto parse_scope = [&](const GgufKv & kv, const std::string & kname, llama_glp_apply_scope & dst) -> bool {
-        if (kv.type != GT_STRING) { err_out = kname + " must be a string"; return false; }
-        const std::string s = to_lower(trim(kv.str));
-        if (s == "all") { dst = LLAMA_GLP_SCOPE_ALL; return true; }
-        if (s == "decode_only") { dst = LLAMA_GLP_SCOPE_DECODE_ONLY; return true; }
-        err_out = "Unsupported " + kname + "='" + kv.str + "' (expected 'all' or 'decode_only')";
-        return false;
-    };
-    bool has_native_sc = false, has_legacy_sc = false;
-    llama_glp_apply_scope native_sc = LLAMA_GLP_SCOPE_ALL, legacy_sc = LLAMA_GLP_SCOPE_ALL;
+    out->apply_scope = LLAMA_GLP_SCOPE_ALL;
     if (const auto * kv = gf.find("glp.apply_scope")) {
         if (spec_ver < 5) { err_out = "glp.apply_scope requires glp.spec_version >= 5"; return nullptr; }
-        if (!parse_scope(*kv, "glp.apply_scope", native_sc)) return nullptr;
-        has_native_sc = true;
+        if (kv->type != GT_STRING) { err_out = "glp.apply_scope must be a string"; return nullptr; }
+        const std::string s = to_lower(trim(kv->str));
+        if (s == "all") out->apply_scope = LLAMA_GLP_SCOPE_ALL;
+        else if (s == "decode_only") out->apply_scope = LLAMA_GLP_SCOPE_DECODE_ONLY;
+        else { err_out = "Unsupported glp.apply_scope='" + kv->str + "' (expected 'all' or 'decode_only')"; return nullptr; }
     }
-    if (const auto * kv = gf.find("controlvector.apply_scope")) {
-        if (!parse_scope(*kv, "controlvector.apply_scope", legacy_sc)) return nullptr;
-        has_legacy_sc = true;
-    }
-    if (has_native_sc && has_legacy_sc && native_sc != legacy_sc) {
-        err_out = "Conflicting glp.apply_scope and controlvector.apply_scope";
-        return nullptr;
-    }
-    out->apply_scope = has_native_sc ? native_sc : (has_legacy_sc ? legacy_sc : LLAMA_GLP_SCOPE_ALL);
 
     // 8. v6 response_knee, layer_knees, gate_*, mod_*
     float response_knee = 0.0f;
@@ -1189,6 +1163,10 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         double v = 0.0;
         if (!is_numeric_kv(*kv, v) || !std::isfinite(v) || v < 0.0) {
             err_out = "glp.response_knee must be finite and >= 0.0";
+            return nullptr;
+        }
+        if (v > 0.0 && out->clamp != LLAMA_GLP_CLAMP_RELU) {
+            err_out = "glp.response_knee > 0 requires glp.clamp='relu'";
             return nullptr;
         }
         response_knee = static_cast<float>(v);
@@ -1202,10 +1180,15 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         if (!parse_layer_float_map(kv->str, "glp.layer_knees", layer_knees, err_out)) return nullptr;
         for (const auto & [lid, kv_val] : layer_knees) {
             if (kv_val < 0.0) { err_out = "glp.layer_knees[" + std::to_string(lid) + "] must be >= 0.0"; return nullptr; }
+            if (kv_val > 0.0 && out->clamp != LLAMA_GLP_CLAMP_RELU) {
+                err_out = "glp.layer_knees > 0 requires glp.clamp='relu'";
+                return nullptr;
+            }
         }
     }
 
     bool has_gate_key = false;
+    bool has_any_gate_meta = false;
     uint32_t gate_layer_decl = 0;
     if (const auto * kv = gf.find("glp.gate_layer")) {
         if (spec_ver < 6) { err_out = "glp.gate_layer requires glp.spec_version >= 6"; return nullptr; }
@@ -1217,14 +1200,20 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         }
         gate_layer_decl = static_cast<uint32_t>(gl);
         has_gate_key = true;
+        has_any_gate_meta = true;
     }
 
-    auto read_v6_float = [&](const char * kname, float & dst, bool unit_range) -> bool {
+    auto read_v6_float = [&](const char * kname, float & dst, bool unit_range, bool non_negative) -> bool {
         if (const auto * kv = gf.find(kname)) {
             if (spec_ver < 6) { err_out = std::string(kname) + " requires glp.spec_version >= 6"; return false; }
+            has_any_gate_meta = true;
             double v = 0.0;
             if (!is_numeric_kv(*kv, v) || !std::isfinite(v)) {
                 err_out = std::string(kname) + " must be a finite number";
+                return false;
+            }
+            if (non_negative && v < 0.0) {
+                err_out = std::string(kname) + " must be >= 0.0";
                 return false;
             }
             if (unit_range && (v < 0.0 || v > 1.0)) {
@@ -1235,21 +1224,23 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         }
         return true;
     };
-    if (!read_v6_float("glp.gate_bias",  out->gate_bias,  false)) return nullptr;
-    if (!read_v6_float("glp.gate_beta",  out->gate_beta,  false)) return nullptr;
-    if (!read_v6_float("glp.gate_floor", out->gate_floor, true))  return nullptr;
-    if (!read_v6_float("glp.gate_ceil",  out->gate_ceil,  true))  return nullptr;
+    if (!read_v6_float("glp.gate_bias",  out->gate_bias,  false, false)) return nullptr;
+    if (!read_v6_float("glp.gate_beta",  out->gate_beta,  false, true))  return nullptr;
+    if (!read_v6_float("glp.gate_floor", out->gate_floor, true,  false)) return nullptr;
+    if (!read_v6_float("glp.gate_ceil",  out->gate_ceil,  true,  false)) return nullptr;
     if (out->gate_ceil < out->gate_floor) {
         err_out = "glp.gate_ceil < glp.gate_floor";
         return nullptr;
     }
 
+    bool has_any_mod_meta = false;
     if (const auto * kv = gf.find("glp.mod_beta")) {
         if (spec_ver < 6) { err_out = "glp.mod_beta requires glp.spec_version >= 6"; return nullptr; }
         if (out->mode != LLAMA_GLP_MODE_PROJECT) { err_out = "glp.mod_beta requires glp.mode='project'"; return nullptr; }
         double v = 0.0;
-        if (!is_numeric_kv(*kv, v) || !std::isfinite(v)) { err_out = "glp.mod_beta must be finite"; return nullptr; }
+        if (!is_numeric_kv(*kv, v) || !std::isfinite(v) || v < 0.0) { err_out = "glp.mod_beta must be finite and >= 0.0"; return nullptr; }
         out->mod_beta = static_cast<float>(v);
+        has_any_mod_meta = true;
     }
 
     std::map<uint32_t, double> mod_biases;
@@ -1258,6 +1249,7 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         if (out->mode != LLAMA_GLP_MODE_PROJECT) { err_out = "glp.mod_biases requires glp.mode='project'"; return nullptr; }
         if (kv->type != GT_STRING) { err_out = "glp.mod_biases must be a string"; return nullptr; }
         if (!parse_layer_float_map(kv->str, "glp.mod_biases", mod_biases, err_out)) return nullptr;
+        if (!mod_biases.empty()) has_any_mod_meta = true;
     }
 
     // 9. Scan direction.*, probe.*, gate.*, mod.* tensors
@@ -1412,11 +1404,12 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         }
     }
 
-    // 11. Verify content_sha256 & probe_sha256 on raw <f4 bytes before normalization
-    Sha256 h_dirs;
-    for (const auto & e : dir_entries) h_dirs.update(e.raw, e.nbytes);
-    Sha256 h_unified = h_dirs;
-    const std::string sha_dirs_hex = h_dirs.final_hex();
+    // 11. Sort v6 gate/mod and verify canonical grouped glp.content_sha256 = sha256(dirs || probes || gate || mod)
+    std::sort(gate_entries.begin(), gate_entries.end(), entry_lt);
+    std::sort(mod_entries.begin(), mod_entries.end(), entry_lt);
+
+    Sha256 h_unified;
+    for (const auto & e : dir_entries) h_unified.update(e.raw, e.nbytes);
 
     if (has_probes) {
         Sha256 h_probes;
@@ -1430,18 +1423,19 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
             return nullptr;
         }
     }
+    for (const auto & e : gate_entries) h_unified.update(e.raw, e.nbytes);
+    for (const auto & e : mod_entries)  h_unified.update(e.raw, e.nbytes);
+
     const std::string sha_unified_hex = h_unified.final_hex();
     if (const auto * kv = gf.find("glp.content_sha256")) {
         if (kv->type != GT_STRING) { err_out = "glp.content_sha256 must be a string"; return nullptr; }
         const std::string decl_c = to_lower(trim(kv->str));
-        const bool ok_unified = (decl_c == sha_unified_hex);
-        const bool ok_dirs = has_probes && has_declared_probe_sha && (decl_c == sha_dirs_hex);
-        if (!ok_unified && !ok_dirs) {
+        if (decl_c != sha_unified_hex) {
             err_out = "glp.content_sha256 mismatch";
             return nullptr;
         }
     }
-    out->content_sha256 = sha_dirs_hex;
+    out->content_sha256 = sha_unified_hex;
 
     // 12. Check referenced layers across all maps & v6 gate/mod tensors
     for (const auto & [lid, _] : layer_scales) {
@@ -1452,9 +1446,6 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
     }
     for (const auto & [lid, _] : layer_knees) {
         if (!steered_layers.count(lid)) { err_out = "glp.layer_knees references missing layer " + std::to_string(lid); return nullptr; }
-    }
-    for (const auto & [lid, _] : mod_biases) {
-        if (!steered_layers.count(lid)) { err_out = "glp.mod_biases references missing layer " + std::to_string(lid); return nullptr; }
     }
     for (const auto & e : orientation_entries) {
         if (!steered_layers.count(e.layer)) { err_out = "glp.orientation_margin references missing layer " + std::to_string(e.layer); return nullptr; }
@@ -1469,13 +1460,21 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         err_out = "At most one gate.<L> tensor is supported";
         return nullptr;
     }
-    if (has_gate_key && gate_entries.empty()) {
-        err_out = "glp.gate_layer declared without matching gate.<L> tensor";
+    if (gate_entries.empty() && has_any_gate_meta) {
+        err_out = "Orphan glp.gate_* metadata declared without matching gate.<L> tensor";
         return nullptr;
     }
     if (gate_entries.size() == 1) {
+        if (out->apply_scope != LLAMA_GLP_SCOPE_DECODE_ONLY) {
+            err_out = "gate.<L> requires glp.apply_scope='decode_only'";
+            return nullptr;
+        }
         if (has_gate_key && gate_entries[0].layer != gate_layer_decl) {
             err_out = "gate.<L> tensor layer does not match glp.gate_layer";
+            return nullptr;
+        }
+        if (gate_entries[0].layer > *steered_layers.begin()) {
+            err_out = "gate.<L> layer must be <= min(direction.* layers)";
             return nullptr;
         }
         out->has_gate   = true;
@@ -1483,6 +1482,10 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
         out->gate_vec   = gate_entries[0].vals;
     }
 
+    if (mod_entries.empty() && has_any_mod_meta) {
+        err_out = "Orphan glp.mod_* metadata declared without mod.<L> tensors";
+        return nullptr;
+    }
     std::unordered_map<uint32_t, std::vector<float>> mod_by_layer;
     for (const auto & me : mod_entries) {
         if (!steered_layers.count(me.layer)) {
@@ -1494,6 +1497,12 @@ std::shared_ptr<llama_glp_vector> llama_glp_vector::load_bytes(
             return nullptr;
         }
         mod_by_layer[me.layer] = me.vals;
+    }
+    for (const auto & [lid, _] : mod_biases) {
+        if (!mod_by_layer.count(lid)) {
+            err_out = "glp.mod_biases references layer " + std::to_string(lid) + " without matching mod.<L> tensor";
+            return nullptr;
+        }
     }
 
     // 13. Build per-layer operators, verify orthonormality (rank > 1) & biorthogonality (oblique)
